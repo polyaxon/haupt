@@ -40,11 +40,22 @@
         opacity: 0.35;
       }
     }
+    /* The code font (logs, shell, code blocks), served by the app so browsers that hide installed fonts render it too;
+       sized to Consolas' character width */
+    @font-face {
+      font-family: 'Inconsolata';
+      src: url("{% static 'vendors/fonts/Inconsolata/inconsolata-latin-wght-normal.woff2' %}?version={{ ui_assets_version }}") format('woff2');
+      font-weight: 200 900;
+      font-style: normal;
+      font-display: swap;
+      size-adjust: 110%;
+    }
   </style>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
   <link rel="icon" type="image/png" href="{% static 'images/favicon.ico' %}?version={{ ui_assets_version }}"/>
   <link rel="icon" type="image/svg+xml" href="{% static 'images/favicon.svg' %}?version={{ ui_assets_version }}"/>
+  <link rel="preload" href="{% static 'vendors/fonts/Inconsolata/inconsolata-latin-wght-normal.woff2' %}?version={{ ui_assets_version }}" as="font" type="font/woff2" crossorigin/>
   <base href="{{ ui_base_url }}">
 </head>
 
