@@ -2,3 +2,4 @@ Django<6.2
 djangorestframework<3.19
 django-cors-headers<4.10
 numpy
+sentry-sdk<3
