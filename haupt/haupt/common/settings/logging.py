@@ -43,6 +43,7 @@ def set_logging(
             },
         },
         "loggers": {
+            "django": {"handlers": [], "level": "INFO", "propagate": True},
             "django.request": {
                 "propagate": True,
                 "handlers": ["console"],
