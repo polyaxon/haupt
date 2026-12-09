@@ -17,6 +17,7 @@ from haupt.db.abstracts.status import StatusModel
 from haupt.db.abstracts.tag import TagModel
 from haupt.db.abstracts.uid import UuidModel
 from haupt.db.defs import Models
+from polyaxon._constants.metadata import META_ANCHOR
 from polyaxon.schemas import (
     ManagedBy,
     V1CloningKind,
@@ -165,6 +166,11 @@ class BaseRun(
     @property
     def has_pipeline(self):
         return self.is_dag or self.is_matrix or self.is_schedule
+
+    @property
+    def is_manual_pipeline(self):
+        # A DAG holding the runs its anchor creates; its status follows the anchor.
+        return self.is_dag and bool((self.meta_info or {}).get(META_ANCHOR))
 
     @property
     def has_tuner_runtime(self):

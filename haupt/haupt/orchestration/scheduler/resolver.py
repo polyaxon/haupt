@@ -665,9 +665,11 @@ class SchedulingResolver(resolver.BaseResolver):
                 META_CONCURRENCY
             ] = self.compiled_operation.matrix.concurrency  # fmt: skip
         elif self.run.is_dag and self.compiled_operation.run.concurrency:
-            self.run.meta_info[
-                META_CONCURRENCY
-            ] = self.compiled_operation.run.concurrency  # fmt: skip
+            # A manual pipeline's running anchor counts as one of its runs
+            self.run.meta_info[META_CONCURRENCY] = (
+                self.compiled_operation.run.concurrency
+                + (1 if self.run.is_manual_pipeline else 0)
+            )
 
         # Handle early stopping
         if self.run.is_matrix and self.compiled_operation.matrix.early_stopping:
@@ -1284,7 +1286,15 @@ class SchedulingResolver(resolver.BaseResolver):
             new_run_status(run=run, condition=condition)
             return False
 
+    def apply_operation_contexts(self):
+        # A manual pipeline has no operations to resolve: its runs come from the API.
+        if self.run.is_manual_pipeline:
+            return
+        super().apply_operation_contexts()
+
     def _apply_pipeline_contexts(self):
+        if self.run.is_manual_pipeline:
+            return self.compiled_operation
         if self.compiled_operation.schedule:
             self._create_operation_schedule(
                 run=self.run, compiled_operation=self.compiled_operation

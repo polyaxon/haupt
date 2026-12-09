@@ -36,7 +36,7 @@ class APIHandler:
         ) or event.data["managed_by"] == ManagedBy.USER:
             return
 
-        # Run is managed by a pipeline
+        # Run is managed by a pipeline, unless the API added it to a manual one
         if (
             event.instance
             and (
@@ -44,6 +44,10 @@ class APIHandler:
                 or event.data.get("pipeline_id") is not None
             )
             and event.instance.status != V1Statuses.RESUMING
+            and not (
+                event.instance.pipeline_id
+                and event.instance.pipeline.is_manual_pipeline
+            )
         ):
             return
 

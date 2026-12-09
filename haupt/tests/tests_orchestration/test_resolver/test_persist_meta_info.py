@@ -39,6 +39,7 @@ class TestPersistMetaInfo(TestCase):
         run.meta_info = {}
         run.is_matrix = kind == V1RunKind.MATRIX
         run.is_dag = kind == V1RunKind.DAG
+        run.is_manual_pipeline = False
         return run
 
     def test_matrix_concurrency_sets_meta(self):
@@ -61,6 +62,11 @@ class TestPersistMetaInfo(TestCase):
         )
         SchedulingResolver._persist_meta_info(self._make_resolver(run, op))
         assert run.meta_info[META_CONCURRENCY] == 3
+
+        # A manual pipeline's running anchor takes a slot of its own
+        run.is_manual_pipeline = True
+        SchedulingResolver._persist_meta_info(self._make_resolver(run, op))
+        assert run.meta_info[META_CONCURRENCY] == 4
 
     def test_matrix_without_concurrency_skips_meta(self):
         run = self._make_run(kind=V1RunKind.MATRIX)

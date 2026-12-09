@@ -641,7 +641,10 @@ class SchedulingManager:
     def _start_pipeline(cls, run: Models.Run):
         dag = flows.get_run_dag(run)
         max_budget = 100
-        independent_ops = dags.get_independent_ops(dag)
+        # A manual pipeline's runs are prepared when the API creates them
+        independent_ops = (
+            [] if run.is_manual_pipeline else dags.get_independent_ops(dag)
+        )
         run_max_budget = cls._get_max_budget(run)
         if len(independent_ops) > 1 and run_max_budget > 0:
             max_budget = run_max_budget
@@ -1542,7 +1545,7 @@ class SchedulingManager:
     @staticmethod
     def _has_interrupted_children(run: Models.Run) -> bool:
         # Interrupted while creating its children, preparing again duplicates them
-        if run.has_pipeline and run.has_children:
+        if run.has_pipeline and run.has_children and not run.is_manual_pipeline:
             _logger.warning(
                 "Run `%s` is `%s` and already has children, it was not prepared again.",
                 run.id,
@@ -1564,7 +1567,7 @@ class SchedulingManager:
         claimed = cls._claim_runs("before prepare", queryset, last_date, limit)
         children = Models.Run.objects.filter(pipeline_id=OuterRef("id"))
         for run in claimed.annotate(has_children=Exists(children)).only(
-            "id", "kind", "status"
+            "id", "kind", "status", "meta_info"
         ):
             if cls._has_interrupted_children(run):
                 continue
