@@ -1110,10 +1110,15 @@ class SchedulingResolver(resolver.BaseResolver):
         run = run.controller if run.controller_id else run
         meta_info = {}
         if META_UPLOAD_ARTIFACTS in run.meta_info:
+            meta_info[META_UPLOAD_ARTIFACTS] = run.meta_info[META_UPLOAD_ARTIFACTS]
+        # The whole run is copied, so mounts without a destination pass down too
+        has_mounts = run.content and (
+            CompiledOperationSpecification.read(run.content).get_resolved_mount()
+        )
+        if meta_info or has_mounts:
             meta_info[META_COPY_ARTIFACTS] = V1ArtifactsType(
                 dirs=[run.uuid.hex]
             ).to_dict()
-            meta_info[META_UPLOAD_ARTIFACTS] = run.meta_info[META_UPLOAD_ARTIFACTS]
         return meta_info
 
     @staticmethod

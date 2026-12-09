@@ -34,7 +34,10 @@ from polyaxon._contexts import (
     sections as ctx_sections,
 )
 from polyaxon._flow.polyaxonfile import V1Polyaxonfile
-from polyaxon._polyaxonfile import OperationSpecification
+from polyaxon._polyaxonfile import (
+    CompiledOperationSpecification,
+    OperationSpecification,
+)
 from polyaxon._polyaxonfile.specs import compose_polyaxonfile, read_polyaxonfile
 from polyaxon._polyaxonfile.specs.libs.engine import (
     render_name_suffix,
@@ -680,6 +683,15 @@ class OperationsService(Service):
         )
         return run
 
+    @staticmethod
+    def _get_mount_dirs(run: BaseRun) -> List[str]:
+        # A mount without a destination lands in the run root and can't be
+        # copied on its own (#2171).
+        if not run.content:
+            return []
+        mounts = CompiledOperationSpecification.read(run.content).get_resolved_mount()
+        return ["{}/{}".format(run.uuid.hex, m.path_to) for m in mounts if m.path_to]
+
     def _clone_run(
         self,
         run: BaseRun,
@@ -718,11 +730,13 @@ class OperationsService(Service):
             meta_info[META_COPY_ARTIFACTS] = V1ArtifactsType(
                 dirs=[original_uuid]
             ).to_dict()
-        if META_COPY_ARTIFACTS not in meta_info and upload_artifacts:
-            # Handle default copy mode
-            meta_info[META_COPY_ARTIFACTS] = V1ArtifactsType(
-                dirs=["{}/{}".format(original_uuid, upload_artifacts)]
-            ).to_dict()
+        if META_COPY_ARTIFACTS not in meta_info:
+            # Restart: copy only what the original run uploaded
+            dirs = self._get_mount_dirs(run)
+            if upload_artifacts:
+                dirs.insert(0, "{}/{}".format(original_uuid, upload_artifacts))
+            if dirs:
+                meta_info[META_COPY_ARTIFACTS] = V1ArtifactsType(dirs=dirs).to_dict()
 
         instance = self.init_run(
             project_id=run.project_id,

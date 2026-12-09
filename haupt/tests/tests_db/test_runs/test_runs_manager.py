@@ -475,3 +475,38 @@ class TestRunManager(TestCase):
             META_UPLOAD_ARTIFACTS: "foo",
             META_COPY_ARTIFACTS: {"dirs": ["{}/foo".format(self.run.uuid.hex)]},
         }
+
+    def test_clone_run_with_mounts(self):
+        values = get_fxt_job_with_inputs()
+        values["mount"] = ["./src:code", "./data:datasets", "./notes"]
+        original = operations.init_and_save_run(
+            project_id=self.project.id,
+            op_spec=OperationSpecification.read(values=values),
+            user_id=self.user.id,
+        )
+        uuid = original.uuid.hex
+        mount_dirs = ["{}/code".format(uuid), "{}/datasets".format(uuid)]
+
+        # Restart copies each mount with a destination
+        run = operations.restart_run(run=original)
+        assert run.meta_info == {META_COPY_ARTIFACTS: {"dirs": mount_dirs}}
+
+        # Restart copies the upload and the mounts
+        original.meta_info = {META_UPLOAD_ARTIFACTS: "foo"}
+        original.save()
+        run = operations.restart_run(run=original)
+        assert run.meta_info == {
+            META_UPLOAD_ARTIFACTS: "foo",
+            META_COPY_ARTIFACTS: {"dirs": ["{}/foo".format(uuid)] + mount_dirs},
+        }
+
+        # Explicit copy artifacts win
+        explicit = {"dirs": ["{}/resources".format(uuid)]}
+        run = operations.restart_run(
+            run=original, meta_info={META_COPY_ARTIFACTS: explicit}
+        )
+        assert run.meta_info[META_COPY_ARTIFACTS] == explicit
+
+        # Copy keeps copying the whole run
+        run = operations.copy_run(run=original)
+        assert run.meta_info[META_COPY_ARTIFACTS] == {"dirs": [uuid]}
