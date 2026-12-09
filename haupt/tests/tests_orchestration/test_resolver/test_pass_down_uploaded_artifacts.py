@@ -1,11 +1,14 @@
-import uuid
-
 from mock import MagicMock
+import uuid
 
 from django.test import TestCase
 
 from haupt.orchestration.scheduler.resolver import SchedulingResolver
-from polyaxon._constants.metadata import META_COPY_ARTIFACTS, META_UPLOAD_ARTIFACTS
+from polyaxon._constants.metadata import (
+    META_ANCHOR,
+    META_COPY_ARTIFACTS,
+    META_UPLOAD_ARTIFACTS,
+)
 from polyaxon._polyaxonfile import OperationSpecification
 from polyaxon._utils.fixtures import get_fxt_job_with_inputs
 
@@ -18,6 +21,7 @@ class TestPassDownUploadedArtifacts(TestCase):
             values["mount"] = mount
         run = MagicMock()
         run.controller_id = None
+        run.is_manual_pipeline = False
         run.uuid = uuid.uuid4()
         run.meta_info = meta_info or {}
         run.content = OperationSpecification.compile_operation(
@@ -50,4 +54,15 @@ class TestPassDownUploadedArtifacts(TestCase):
         child.controller = controller
         assert SchedulingResolver._pass_down_uploaded_artifacts(child) == {
             META_COPY_ARTIFACTS: {"dirs": [controller.uuid.hex]},
+        }
+
+    def test_manual_pipeline_uses_its_anchor(self):
+        # The upload is in the anchor's folder, not the pipeline's
+        anchor = self._make_run(mount=["./src:code"])
+        pipeline = self._make_run()
+        pipeline.is_manual_pipeline = True
+        pipeline.meta_info = {META_ANCHOR: anchor.uuid.hex}
+        pipeline.pipeline_runs.filter.return_value.first.return_value = anchor
+        assert SchedulingResolver._pass_down_uploaded_artifacts(pipeline) == {
+            META_COPY_ARTIFACTS: {"dirs": [anchor.uuid.hex]},
         }

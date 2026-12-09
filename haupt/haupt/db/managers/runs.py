@@ -7,6 +7,7 @@ from clipped.utils.names import generate_name
 from haupt.common.authentication.base import is_normal_user
 from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
+from polyaxon._constants.metadata import META_ANCHOR
 from polyaxon.schemas import (
     LifeCycle,
     ManagedBy,
@@ -110,6 +111,12 @@ def get_runs_for(
 
 def is_pipeline_done(run: BaseRun) -> bool:
     return not run.pipeline_runs.exclude(status__in=LifeCycle.DONE_VALUES).exists()
+
+
+def get_pipeline_anchor(run: BaseRun) -> Optional[BaseRun]:
+    if not run.is_manual_pipeline:
+        return None
+    return run.pipeline_runs.filter(uuid=run.meta_info[META_ANCHOR]).first()
 
 
 def get_scheduled_runs(run_id: int, controller: bool = False):

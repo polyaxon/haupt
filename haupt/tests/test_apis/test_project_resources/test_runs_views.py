@@ -3105,6 +3105,13 @@ class TestProjectRunsCreateViewV1(BaseTest):
         values.update(kwargs)
         return RunFactory(**values)
 
+    def _manual_pipeline(self, status, anchor_status=V1Statuses.RUNNING):
+        pipeline = self._anchor(kind=V1RunKind.DAG, status=status)
+        anchor = self._anchor(status=anchor_status, pipeline=pipeline)
+        pipeline.meta_info = {META_ANCHOR: anchor.uuid.hex}
+        pipeline.save()
+        return pipeline.uuid.hex
+
     def test_create_manual_pipeline(self):
         anchor = self._anchor()
         resp = self._post(
@@ -3245,16 +3252,15 @@ class TestProjectRunsCreateViewV1(BaseTest):
         # Nothing beyond the two runs created above
         assert Run.objects.count() == count + 2
 
-        # `pipeline` takes a manual pipeline in this project that isn't done
-        done = self._anchor(
-            kind=V1RunKind.DAG,
-            status=V1Statuses.SUCCEEDED,
-            meta_info={META_ANCHOR: anchor.uuid.hex},
-        )
+        # `pipeline` takes a manual pipeline in this project that isn't stopping or
+        # done, nor its anchor
         pipelines = [
             uuid.uuid4().hex,
             self._anchor(kind=V1RunKind.DAG).uuid.hex,
-            done.uuid.hex,
+            self._manual_pipeline(V1Statuses.SUCCEEDED),
+            self._manual_pipeline(V1Statuses.STOPPING),
+            self._manual_pipeline(V1Statuses.RUNNING, V1Statuses.SUCCEEDED),
+            self._manual_pipeline(V1Statuses.RUNNING, V1Statuses.STOPPING),
         ]
         for pipeline in pipelines:
             resp = self._post({"content": job, "pipeline": pipeline})

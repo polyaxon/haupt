@@ -25,6 +25,7 @@ from haupt.db.managers.live_state import (
 from haupt.db.managers.runs import (
     base_approve_run,
     get_failed_stopped_and_all_runs,
+    get_pipeline_anchor,
     get_stopping_pipelines_with_no_runs,
     is_pipeline_done,
 )
@@ -989,6 +990,45 @@ class SchedulingManager:
         artifacts = [V1RunArtifact.from_dict(a) for a in artifacts]
         atomic_set_artifacts(run=run, artifacts=artifacts)
 
+    @staticmethod
+    def _stop_pipeline_runs(dependent_runs: QuerySet, reason: str):
+        # Set the active ops to stopping
+        active_pipeline_runs = dependent_runs.filter(status__in=LifeCycle.ON_K8S_VALUES)
+        if active_pipeline_runs:
+            condition = V1StatusCondition.get_condition(
+                type=V1Statuses.STOPPING,
+                status="True",
+                reason=reason,
+                message="Pipeline controller requested to stop the run.",
+            )
+            bulk_new_run_status(active_pipeline_runs, condition)
+        # Set any dependent pipeline with no pipeline
+        pipeline_pipeline_runs = get_stopping_pipelines_with_no_runs(dependent_runs)
+        if pipeline_pipeline_runs:
+            condition = V1StatusCondition.get_condition(
+                type=V1Statuses.STOPPED,
+                status="True",
+                reason=reason,
+                message="Pipeline controller requested to stop the run.",
+            )
+            bulk_new_run_status(pipeline_pipeline_runs, condition)
+        # Set the non active / non done ops to stopped
+        pipeline_runs = dependent_runs.exclude(
+            status__in=LifeCycle.ON_K8S_VALUES
+            | LifeCycle.DONE_VALUES
+            | {
+                V1Statuses.STOPPING,
+            }
+        )
+        if pipeline_runs:
+            condition = V1StatusCondition.get_condition(
+                type=V1Statuses.STOPPED,
+                status="True",
+                reason=reason,
+                message="Pipeline controller requested to stop the run.",
+            )
+            bulk_new_run_status(pipeline_runs, condition)
+
     @classmethod
     def runs_stop(
         cls,
@@ -1011,46 +1051,7 @@ class SchedulingManager:
                 ).exists():
                     new_run_stop_status(run=run, message=None)
                     return
-                # Set the active ops to stopping
-                active_pipeline_runs = dependent_runs.filter(
-                    status__in=LifeCycle.ON_K8S_VALUES
-                )
-                if active_pipeline_runs:
-                    condition = V1StatusCondition.get_condition(
-                        type=V1Statuses.STOPPING,
-                        status="True",
-                        reason=reason,
-                        message="Pipeline controller requested to stop the run.",
-                    )
-                    bulk_new_run_status(active_pipeline_runs, condition)
-                # Set any dependent pipeline with no pipeline
-                pipeline_pipeline_runs = get_stopping_pipelines_with_no_runs(
-                    dependent_runs
-                )
-                if pipeline_pipeline_runs:
-                    condition = V1StatusCondition.get_condition(
-                        type=V1Statuses.STOPPED,
-                        status="True",
-                        reason=reason,
-                        message="Pipeline controller requested to stop the run.",
-                    )
-                    bulk_new_run_status(pipeline_pipeline_runs, condition)
-                # Set the non active / non done ops to stopped
-                pipeline_runs = dependent_runs.exclude(
-                    status__in=LifeCycle.ON_K8S_VALUES
-                    | LifeCycle.DONE_VALUES
-                    | {
-                        V1Statuses.STOPPING,
-                    }
-                )
-                if pipeline_runs:
-                    condition = V1StatusCondition.get_condition(
-                        type=V1Statuses.STOPPED,
-                        status="True",
-                        reason=reason,
-                        message="Pipeline controller requested to stop the run.",
-                    )
-                    bulk_new_run_status(pipeline_runs, condition)
+                cls._stop_pipeline_runs(dependent_runs, reason=reason)
                 # If none of the ops is in the stopping mode we mark the operation as stopped
                 if not dependent_runs.exclude(
                     status__in=LifeCycle.DONE_VALUES
@@ -1429,6 +1430,16 @@ class SchedulingManager:
             )
 
         reason = "SchedulerCheckPipeline"
+        anchor = get_pipeline_anchor(run)
+        if anchor and LifeCycle.is_done(anchor.status) and not is_pipeline_done(run):
+            # Nothing waits on these runs once the anchor is done; idle ones stop
+            # right away, so the pipeline may be done below.
+            cls._stop_pipeline_runs(
+                Models.Run.objects.filter(
+                    Q(pipeline_id=run.id) | Q(controller_id=run.id)
+                ),
+                reason="PipelineAnchorDone",
+            )
         if is_pipeline_done(run):
             if LifeCycle.stopped(run.status):
                 return
@@ -1448,6 +1459,15 @@ class SchedulingManager:
                     status="True",
                     reason=reason,
                     message="Pipeline has stopped.",
+                )
+            elif anchor:
+                condition = V1StatusCondition.get_condition(
+                    type=anchor.status,
+                    status="True",
+                    reason=reason,
+                    message="Pipeline follows its anchor `{}`.".format(
+                        anchor.name or anchor.uuid.hex
+                    ),
                 )
             else:
                 runs_count = get_failed_stopped_and_all_runs(run.id)

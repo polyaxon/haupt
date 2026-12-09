@@ -19,6 +19,7 @@ from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
 from haupt.db.managers.artifacts import set_artifacts
 from haupt.db.managers.cache import get_run_state
+from haupt.db.managers.runs import get_pipeline_anchor
 from haupt.db.managers.statuses import new_run_status
 from haupt.db.managers.versions import get_component_version_state
 from haupt.db.query_managers.run import RunsOfflineFilter
@@ -1110,6 +1111,8 @@ class SchedulingResolver(resolver.BaseResolver):
     @staticmethod
     def _pass_down_uploaded_artifacts(run: BaseRun):
         run = run.controller if run.controller_id else run
+        # A manual pipeline's uploads are in its anchor's folder
+        run = get_pipeline_anchor(run) or run
         meta_info = {}
         if META_UPLOAD_ARTIFACTS in run.meta_info:
             meta_info[META_UPLOAD_ARTIFACTS] = run.meta_info[META_UPLOAD_ARTIFACTS]

@@ -19,7 +19,7 @@ from haupt.apis.serializers.base.settings import FullSettingsMixin, SettingsMixi
 from haupt.apis.serializers.base.tags import TagsMixin
 from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
-from haupt.db.managers.runs import create_run
+from haupt.db.managers.runs import create_run, get_pipeline_anchor
 from haupt.orchestration import operations
 from haupt.orchestration.scheduler.resolver import SchedulingResolver
 from polyaxon._constants.metadata import META_ANCHOR
@@ -450,13 +450,15 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
         pipeline = Models.Run.objects.filter(
             project=project, uuid=pipeline_uuid
         ).first()
+        anchor = get_pipeline_anchor(pipeline) if pipeline else None
         if (
-            not pipeline
-            or not pipeline.is_manual_pipeline
-            or LifeCycle.is_done(pipeline.status)
+            not anchor
+            or LifeCycle.is_done(pipeline.status, progressing=True)
+            or LifeCycle.is_done(anchor.status, progressing=True)
         ):
             raise ValidationError(
-                "`pipeline` must be a manual pipeline in this project that isn't done."
+                "`pipeline` must be a manual pipeline in this project that isn't "
+                "stopping or done, nor its anchor."
             )
         return pipeline
 
