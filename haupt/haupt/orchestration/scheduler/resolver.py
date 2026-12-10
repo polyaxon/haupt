@@ -640,7 +640,16 @@ class SchedulingResolver(resolver.BaseResolver):
         meta_info = self.run.meta_info or {}
         return meta_info.get(META_DESTINATION_IMAGE)
 
+    def _pass_down_pipeline_uploads(self):
+        # A manual pipeline's runs copy its anchor's uploads on their first prepare,
+        # as a DAG's ops do when the DAG creates them
+        pipeline = self.run.pipeline if self.run.status == V1Statuses.CREATED else None
+        if pipeline and pipeline.is_manual_pipeline:
+            meta_info = self._pass_down_uploaded_artifacts(pipeline)
+            self.run.meta_info = meta_info | (self.run.meta_info or {})
+
     def resolve_presets(self):
+        self._pass_down_pipeline_uploads()
         for preset in self._get_meta_artifacts_presets():
             self.compiled_operation = CompiledOperationSpecification.apply_preset(
                 config=self.compiled_operation, preset=preset
@@ -1292,8 +1301,37 @@ class SchedulingResolver(resolver.BaseResolver):
     def apply_operation_contexts(self):
         # A manual pipeline has no operations to resolve: its runs come from the API.
         if self.run.is_manual_pipeline:
+            self._link_anchor()
             return
         super().apply_operation_contexts()
+
+    def _link_anchor(self):
+        if self.run.pipeline_id or self.compiled_operation.run.operations:
+            raise PolyaxonCompilerError(
+                "A pipeline with an anchor can't have operations or be in a pipeline."
+            )
+        anchor = get_pipeline_anchor(self.run)
+        if (
+            not anchor
+            or anchor.pending is not None
+            or anchor.has_pipeline
+            or anchor.pipeline_id not in {None, self.run.id}
+            or LifeCycle.is_done(anchor.status, progressing=True)
+        ):
+            raise PolyaxonCompilerError(
+                "The anchor must be a run in this project that isn't pending, "
+                "stopping or done, isn't a pipeline and isn't in another one."
+            )
+        # The runs the anchor creates join it in the pipeline; another pipeline may
+        # have claimed it since it was checked.
+        if not (
+            Models.Run.objects.filter(id=anchor.id)
+            .filter(Q(pipeline__isnull=True) | Q(pipeline_id=self.run.id))
+            .update(
+                pipeline_id=self.run.id, controller_id=self.run.id, updated_at=now()
+            )
+        ):
+            raise PolyaxonCompilerError("The anchor is already in another pipeline.")
 
     def _apply_pipeline_contexts(self):
         if self.run.is_manual_pipeline:

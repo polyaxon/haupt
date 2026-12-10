@@ -1,4 +1,5 @@
 from typing import Dict, Iterable, List, Optional, Set, Tuple
+import uuid
 
 from django.conf import settings
 from django.db.models import Count, Q
@@ -116,7 +117,14 @@ def is_pipeline_done(run: BaseRun) -> bool:
 def get_pipeline_anchor(run: BaseRun) -> Optional[BaseRun]:
     if not run.is_manual_pipeline:
         return None
-    return run.pipeline_runs.filter(uuid=run.meta_info[META_ANCHOR]).first()
+    # Looked up in the project: it joins the pipeline only once the pipeline compiles
+    try:
+        anchor_uuid = uuid.UUID(str(run.meta_info[META_ANCHOR]))
+    except ValueError:
+        return None
+    return Models.Run.objects.filter(
+        project_id=run.project_id, uuid=anchor_uuid
+    ).first()
 
 
 def get_scheduled_runs(run_id: int, controller: bool = False):

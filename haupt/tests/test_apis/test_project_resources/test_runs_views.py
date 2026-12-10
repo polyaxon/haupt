@@ -33,7 +33,7 @@ from haupt.db.queries.artifacts import project_runs_artifacts
 from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon import settings as polyaxon_settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
-from polyaxon._constants.metadata import META_ANCHOR
+from polyaxon._constants.metadata import META_ANCHOR, META_UPLOAD_ARTIFACTS
 from polyaxon._polyaxonfile import (
     CompiledOperationSpecification,
     OperationSpecification,
@@ -3105,42 +3105,20 @@ class TestProjectRunsCreateViewV1(BaseTest):
         values.update(kwargs)
         return RunFactory(**values)
 
-    def _manual_pipeline(self, status, anchor_status=V1Statuses.RUNNING):
-        pipeline = self._anchor(kind=V1RunKind.DAG, status=status)
+    def _manual_pipeline(self, status, anchor_status=V1Statuses.RUNNING, **kwargs):
+        pipeline = self._anchor(kind=V1RunKind.DAG, status=status, **kwargs)
         anchor = self._anchor(status=anchor_status, pipeline=pipeline)
         pipeline.meta_info = {META_ANCHOR: anchor.uuid.hex}
         pipeline.save()
         return pipeline.uuid.hex
 
-    def test_create_manual_pipeline(self):
-        anchor = self._anchor()
-        resp = self._post(
-            {
-                "content": self._content({"kind": V1RunKind.DAG}),
-                "meta_info": {META_ANCHOR: anchor.uuid.hex},
-            }
-        )
-        assert resp.status_code == status.HTTP_201_CREATED
-        pipeline = Run.objects.get(uuid=resp.data["uuid"])
-        assert pipeline.is_manual_pipeline
-        # The anchor moves under the pipeline
-        anchor.refresh_from_db()
-        assert anchor.pipeline_id == anchor.controller_id == pipeline.id
+    def _create(self, data):
+        resp = self._post(data)
+        assert resp.status_code == status.HTTP_201_CREATED, resp.data
+        return Run.objects.get(uuid=resp.data["uuid"])
 
-        # Runs added through the API join it
-        resp = self._post(
-            {
-                "content": self._content(
-                    {"kind": V1RunKind.JOB, "container": {"image": "test"}}
-                ),
-                "pipeline": pipeline.uuid.hex,
-            }
-        )
-        assert resp.status_code == status.HTTP_201_CREATED
-        child = Run.objects.get(uuid=resp.data["uuid"])
-        assert child.pipeline_id == child.controller_id == pipeline.id
-
-        # It compiles without operations and creates none
+    @staticmethod
+    def _prepare(run):
         agent_config = AgentConfig(
             namespace="foo",
             artifacts_store=V1Connection(
@@ -3150,10 +3128,54 @@ class TestProjectRunsCreateViewV1(BaseTest):
             ),
         )
         with patch.object(polyaxon_settings, "AGENT_CONFIG", agent_config):
-            SchedulingManager.runs_prepare(run_id=pipeline.id, start=False)
-        pipeline.refresh_from_db()
+            SchedulingManager.runs_prepare(run_id=run.id, start=False)
+        run.refresh_from_db()
+        return run
+
+    @staticmethod
+    def _assert_failed(run, message):
+        assert run.status == V1Statuses.FAILED
+        assert message in run.status_conditions[-1]["message"]
+
+    def _create_manual_pipeline(self, anchor):
+        return self._create(
+            {
+                "content": self._content({"kind": V1RunKind.DAG}),
+                "meta_info": {META_ANCHOR: anchor},
+            }
+        )
+
+    def _create_child(self, pipeline):
+        return self._create(
+            {
+                "content": self._content(
+                    {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+                ),
+                "pipeline": pipeline.uuid.hex,
+            }
+        )
+
+    def test_create_manual_pipeline(self):
+        anchor = self._anchor(meta_info={META_UPLOAD_ARTIFACTS: "code"})
+        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
+        assert pipeline.is_manual_pipeline
+
+        # Runs added through the API join it, even before it compiles
+        child = self._create_child(pipeline)
+        assert child.pipeline_id == child.controller_id == pipeline.id
+
+        # It compiles without operations, creates none, and the anchor joins it
+        pipeline = self._prepare(pipeline)
         assert pipeline.status == V1Statuses.COMPILED, pipeline.status_conditions
+        anchor.refresh_from_db()
+        assert anchor.pipeline_id == anchor.controller_id == pipeline.id
         assert pipeline.pipeline_runs.count() == 2
+
+        # Its runs copy the anchor's upload when they compile
+        child = self._prepare(child)
+        assert child.status == V1Statuses.COMPILED, child.status_conditions
+        assert child.meta_info[META_UPLOAD_ARTIFACTS] == "code"
+        assert anchor.uuid.hex in child.content
 
         # Starting it prepares nothing: the API already prepared its runs
         with patch("haupt.orchestration.scheduler.manager.workers.send") as send:
@@ -3161,6 +3183,17 @@ class TestProjectRunsCreateViewV1(BaseTest):
         send.assert_not_called()
         pipeline.refresh_from_db()
         assert pipeline.status == V1Statuses.RUNNING
+
+    def test_create_manual_pipeline_with_a_tracked_anchor(self):
+        # A local script's tracked run anchors a pipeline, and its remote calls join
+        anchor = self._anchor(managed_by=ManagedBy.USER)
+        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
+        child = self._create_child(pipeline)
+        assert child.pipeline_id == child.controller_id == pipeline.id
+        pipeline = self._prepare(pipeline)
+        assert pipeline.status == V1Statuses.COMPILED, pipeline.status_conditions
+        anchor.refresh_from_db()
+        assert anchor.pipeline_id == pipeline.id
 
     def test_create_dag_with_an_empty_anchor(self):
         # An empty anchor doesn't skip the DAG's operations
@@ -3188,9 +3221,7 @@ class TestProjectRunsCreateViewV1(BaseTest):
         assert resp.status_code == status.HTTP_201_CREATED
         assert not Run.objects.get(uuid=resp.data["uuid"]).is_manual_pipeline
 
-    def test_create_manual_pipeline_errors(self):
-        dag = self._content({"kind": V1RunKind.DAG})
-        job = self._content({"kind": V1RunKind.JOB, "container": {"image": "test"}})
+    def test_manual_pipeline_fails_to_compile_with_a_wrong_anchor(self):
         anchors = [
             "not-a-uuid",
             uuid.uuid4().hex,
@@ -3199,16 +3230,17 @@ class TestProjectRunsCreateViewV1(BaseTest):
             self._anchor(project=ProjectFactory()),
             self._anchor(kind=V1RunKind.DAG),
             self._anchor(pipeline=self._anchor(kind=V1RunKind.DAG)),
-            self._anchor(managed_by=ManagedBy.USER),
             self._anchor(pending=V1RunPending.APPROVAL),
         ]
         for anchor in anchors:
             value = anchor if isinstance(anchor, str) else anchor.uuid.hex
-            resp = self._post({"content": dag, "meta_info": {META_ANCHOR: value}})
-            assert resp.status_code == status.HTTP_400_BAD_REQUEST, value
+            pipeline = self._prepare(self._create_manual_pipeline(value))
+            self._assert_failed(pipeline, "The anchor must be")
+            if not isinstance(anchor, str):
+                anchor.refresh_from_db()
+                assert anchor.pipeline_id != pipeline.id
 
-        # Only a managed DAG without operations takes an anchor; nothing is saved
-        # otherwise
+        # Nor with operations, or inside another pipeline
         anchor = self._anchor()
         operations = self._content(
             {
@@ -3223,37 +3255,37 @@ class TestProjectRunsCreateViewV1(BaseTest):
                 ],
             }
         )
-        count = Run.objects.count()
         for data in [
-            {"content": job},
             {"content": operations},
-            {"content": dag, "is_managed": False},
-            {"content": dag, "managed_by": ManagedBy.CLI},
+            {
+                "content": self._content({"kind": V1RunKind.DAG}),
+                "pipeline": self._manual_pipeline(V1Statuses.RUNNING),
+            },
         ]:
             data["meta_info"] = {META_ANCHOR: anchor.uuid.hex}
-            resp = self._post(data)
-            assert resp.status_code == status.HTTP_400_BAD_REQUEST, data
-        resp = self._post({"content": job, "meta_info": [META_ANCHOR]})
-        assert resp.status_code == status.HTTP_400_BAD_REQUEST
-        assert Run.objects.count() == count
+            pipeline = self._prepare(self._create(data))
+            self._assert_failed(pipeline, "can't have operations")
         anchor.refresh_from_db()
         assert anchor.pipeline_id is None
 
-        # Another request claimed the anchor after it was validated
+        # Another pipeline claimed the anchor after it was checked
         claimed = self._anchor()
         stale = Run.objects.get(id=claimed.id)
+        pipeline = self._create_manual_pipeline(claimed.uuid.hex)
         claimed.pipeline = self._anchor(kind=V1RunKind.DAG)
         claimed.save()
-        with patch.object(OperationCreateSerializer, "_get_anchor", return_value=stale):
-            resp = self._post(
-                {"content": dag, "meta_info": {META_ANCHOR: claimed.uuid.hex}}
-            )
-        assert resp.status_code == status.HTTP_400_BAD_REQUEST
-        # Nothing beyond the two runs created above
-        assert Run.objects.count() == count + 2
+        with patch(
+            "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
+            return_value=stale,
+        ):
+            pipeline = self._prepare(pipeline)
+        self._assert_failed(pipeline, "already in another pipeline")
+        claimed.refresh_from_db()
+        assert claimed.pipeline_id != pipeline.id
 
-        # `pipeline` takes a manual pipeline in this project that isn't stopping or
-        # done, nor its anchor
+    def test_create_run_in_a_manual_pipeline_errors(self):
+        # `pipeline` takes an agent-managed manual pipeline in this project that isn't
+        # stopping or done, nor its anchor
         pipelines = [
             uuid.uuid4().hex,
             self._anchor(kind=V1RunKind.DAG).uuid.hex,
@@ -3261,7 +3293,10 @@ class TestProjectRunsCreateViewV1(BaseTest):
             self._manual_pipeline(V1Statuses.STOPPING),
             self._manual_pipeline(V1Statuses.RUNNING, V1Statuses.SUCCEEDED),
             self._manual_pipeline(V1Statuses.RUNNING, V1Statuses.STOPPING),
+            self._manual_pipeline(V1Statuses.RUNNING, managed_by=ManagedBy.USER),
+            self._manual_pipeline(V1Statuses.RUNNING, managed_by=ManagedBy.CLI),
         ]
+        job = self._content({"kind": V1RunKind.JOB, "container": {"image": "test"}})
         for pipeline in pipelines:
             resp = self._post({"content": job, "pipeline": pipeline})
             assert resp.status_code == status.HTTP_400_BAD_REQUEST, pipeline

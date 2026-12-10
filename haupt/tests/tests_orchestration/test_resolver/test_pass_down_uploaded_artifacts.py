@@ -1,4 +1,4 @@
-from mock import MagicMock
+from mock import MagicMock, patch
 import uuid
 
 from django.test import TestCase
@@ -62,7 +62,10 @@ class TestPassDownUploadedArtifacts(TestCase):
         pipeline = self._make_run()
         pipeline.is_manual_pipeline = True
         pipeline.meta_info = {META_ANCHOR: anchor.uuid.hex}
-        pipeline.pipeline_runs.filter.return_value.first.return_value = anchor
-        assert SchedulingResolver._pass_down_uploaded_artifacts(pipeline) == {
-            META_COPY_ARTIFACTS: {"dirs": [anchor.uuid.hex]},
-        }
+        with patch(
+            "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
+            return_value=anchor,
+        ):
+            assert SchedulingResolver._pass_down_uploaded_artifacts(pipeline) == {
+                META_COPY_ARTIFACTS: {"dirs": [anchor.uuid.hex]},
+            }

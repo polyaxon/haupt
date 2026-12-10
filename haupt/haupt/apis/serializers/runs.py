@@ -1,13 +1,11 @@
 from typing import Dict, Optional
-import uuid
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError
 from rest_framework import fields, serializers
 from rest_framework.exceptions import ValidationError
 
 from clipped.compact.pydantic import ValidationError as PydanticValidationError
 from clipped.utils.names import generate_name
-from clipped.utils.tz import now
 from haupt.apis.serializers.base.bookmarks_mixin import BookmarkedSerializerMixin
 from haupt.apis.serializers.base.cloning import CloningMixin
 from haupt.apis.serializers.base.is_managed import IsManagedMixin
@@ -21,9 +19,6 @@ from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
 from haupt.db.managers.runs import create_run, get_pipeline_anchor
 from haupt.orchestration import operations
-from haupt.orchestration.scheduler.resolver import SchedulingResolver
-from polyaxon._constants.metadata import META_ANCHOR
-from polyaxon._polyaxonfile import CompiledOperationSpecification
 from polyaxon.exceptions import PolyaxonException
 from polyaxon.schemas import LifeCycle, ManagedBy, V1RunEdgeKind, V1RunPending
 
@@ -447,62 +442,32 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
     def _get_pipeline(project, pipeline_uuid) -> Optional[Models.Run]:
         if not pipeline_uuid:
             return None
-        pipeline = Models.Run.objects.filter(
-            project=project, uuid=pipeline_uuid
-        ).first()
+        pipeline = (
+            Models.Run.objects.filter(project=project, uuid=pipeline_uuid)
+            .only(
+                "id",
+                "uuid",
+                "project_id",
+                "kind",
+                "status",
+                "managed_by",
+                "meta_info",
+                "controller_id",
+            )
+            .first()
+        )
         anchor = get_pipeline_anchor(pipeline) if pipeline else None
         if (
             not anchor
+            or pipeline.managed_by != ManagedBy.AGENT
             or LifeCycle.is_done(pipeline.status, progressing=True)
             or LifeCycle.is_done(anchor.status, progressing=True)
         ):
             raise ValidationError(
-                "`pipeline` must be a manual pipeline in this project that isn't "
-                "stopping or done, nor its anchor."
+                "`pipeline` must be an agent-managed manual pipeline in this project "
+                "that isn't stopping or done, nor its anchor."
             )
         return pipeline
-
-    @staticmethod
-    def _get_anchor(project, anchor_uuid) -> Optional[Models.Run]:
-        if not anchor_uuid:
-            return None
-        try:
-            anchor_uuid = uuid.UUID(str(anchor_uuid))
-        except ValueError:
-            anchor = None
-        else:
-            anchor = Models.Run.objects.filter(
-                project=project, uuid=anchor_uuid
-            ).first()
-        if (
-            not anchor
-            or not anchor.is_managed
-            or anchor.pending is not None
-            or anchor.has_pipeline
-            or anchor.pipeline_id
-            or LifeCycle.is_done(anchor.status, progressing=True)
-        ):
-            raise ValidationError(
-                "The anchor must be a managed run in this project that isn't pending, "
-                "stopping or done, isn't a pipeline and isn't in one."
-            )
-        return anchor
-
-    @staticmethod
-    def _set_anchor(pipeline, anchor):
-        if (
-            not pipeline.is_dag
-            or CompiledOperationSpecification.read(pipeline.content).run.operations
-        ):
-            raise ValidationError(
-                "A run with an anchor must be a DAG without operations."
-            )
-        # The runs the anchor creates join it in the pipeline; another request may
-        # have claimed it since it was validated.
-        if not Models.Run.objects.filter(id=anchor.id, pipeline__isnull=True).update(
-            pipeline_id=pipeline.id, controller_id=pipeline.id, updated_at=now()
-        ):
-            raise ValidationError("The anchor is already in a pipeline.")
 
     def create(self, validated_data):
         managed_by = validated_data.get("managed_by")
@@ -510,8 +475,6 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
             managed_by = ManagedBy.AGENT
         content = validated_data.get("content")
         meta_info = validated_data.get("meta_info") or {}
-        if not isinstance(meta_info, dict):
-            raise ValidationError("`meta_info` must be an object.")
 
         if managed_by is None:
             raise ValidationError("Run is not validated correctly")
@@ -536,46 +499,32 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
                 pending = V1RunPending.UPLOAD
 
         pipeline = self._get_pipeline(project, validated_data.get("pipeline"))
-        anchor = self._get_anchor(project, meta_info.get(META_ANCHOR))
-        if (pipeline or anchor) and not content:
-            raise ValidationError("`pipeline` and an anchor need a run specification.")
-        if pipeline and anchor:
-            raise ValidationError("A run with an anchor can't be in a pipeline.")
-        if anchor and managed_by != ManagedBy.AGENT:
-            raise ValidationError("A run with an anchor must be managed by an agent.")
-        if pipeline:
-            meta_info = {
-                **SchedulingResolver._pass_down_uploaded_artifacts(pipeline),
-                **meta_info,
-            }
+        if pipeline and not content:
+            raise ValidationError("`pipeline` needs a run specification.")
 
         if is_managed or content:
             try:
-                with transaction.atomic():
-                    instance = operations.init_and_save_run(
-                        project_id=project_id,
-                        user_id=user.id if user else None,
-                        owner_name=project.owner.name,
-                        project_name=project.name,
-                        project_uuid=project.uuid.hex,
-                        username=user.username if user else None,
-                        op_spec=content,
-                        name=name,
-                        description=description,
-                        tags=tags,
-                        meta_info=meta_info,
-                        managed_by=managed_by,
-                        pending=pending,
-                        pipeline_id=pipeline.id if pipeline else None,
-                        controller_id=(
-                            pipeline.controller_id or pipeline.id if pipeline else None
-                        ),
-                        supported_kinds=validated_data.get("supported_kinds"),
-                        supported_owners=validated_data.get("supported_owners"),
-                    )
-                    if anchor:
-                        self._set_anchor(instance, anchor)
-                    return instance
+                return operations.init_and_save_run(
+                    project_id=project_id,
+                    user_id=user.id if user else None,
+                    owner_name=project.owner.name,
+                    project_name=project.name,
+                    project_uuid=project.uuid.hex,
+                    username=user.username if user else None,
+                    op_spec=content,
+                    name=name,
+                    description=description,
+                    tags=tags,
+                    meta_info=meta_info,
+                    managed_by=managed_by,
+                    pending=pending,
+                    pipeline_id=pipeline.id if pipeline else None,
+                    controller_id=(
+                        pipeline.controller_id or pipeline.id if pipeline else None
+                    ),
+                    supported_kinds=validated_data.get("supported_kinds"),
+                    supported_owners=validated_data.get("supported_owners"),
+                )
             except (PydanticValidationError, PolyaxonException, ValueError) as e:
                 raise ValidationError(e)
         else:

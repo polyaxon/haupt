@@ -1431,16 +1431,18 @@ class SchedulingManager:
 
         reason = "SchedulerCheckPipeline"
         anchor = get_pipeline_anchor(run)
-        if anchor and LifeCycle.is_done(anchor.status) and not is_pipeline_done(run):
+        pipeline_done = is_pipeline_done(run)
+        if anchor and LifeCycle.is_done(anchor.status) and not pipeline_done:
             # Nothing waits on these runs once the anchor is done; idle ones stop
-            # right away, so the pipeline may be done below.
+            # right away, so the pipeline may be done now.
             cls._stop_pipeline_runs(
                 Models.Run.objects.filter(
                     Q(pipeline_id=run.id) | Q(controller_id=run.id)
                 ),
                 reason="PipelineAnchorDone",
             )
-        if is_pipeline_done(run):
+            pipeline_done = is_pipeline_done(run)
+        if pipeline_done:
             if LifeCycle.stopped(run.status):
                 return
             elif cls._should_iterate(run):
