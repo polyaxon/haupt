@@ -13,16 +13,14 @@ from clipped.utils.strings import is_template_ref
 from haupt.common.service_interface import Service
 from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
+from haupt.db.managers.runs import PIPELINE_KIND_FLAGS
 from haupt.db.managers.statuses import new_run_status
 from polyaxon._compiler.contexts import resolve_globals_contexts
 from polyaxon._constants.metadata import (
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
-    META_HAS_DAGS,
     META_HAS_HOOKS,
-    META_HAS_JOBS,
     META_HAS_MATRICES,
-    META_HAS_SERVICES,
     META_ITERATION,
     META_RECOMPILE,
     META_UPLOAD_ARTIFACTS,
@@ -234,23 +232,18 @@ class OperationsService(Service):
         if compiled_operation.hooks:
             meta_info[META_HAS_HOOKS] = True
         if compiled_operation.schedule:
-            if compiled_operation.matrix:
-                meta_info[META_HAS_MATRICES] = True
-            elif kind == V1RunKind.JOB:
-                meta_info[META_HAS_JOBS] = True
-            elif kind == V1RunKind.SERVICE:
-                meta_info[META_HAS_SERVICES] = True
-            elif kind == V1RunKind.DAG:
-                meta_info[META_HAS_DAGS] = True
+            flag = (
+                META_HAS_MATRICES
+                if compiled_operation.matrix
+                else PIPELINE_KIND_FLAGS.get(kind)
+            )
+            if flag:
+                meta_info[flag] = True
             kind = V1RunKind.SCHEDULE
             runtime = compiled_operation.schedule.kind
         elif compiled_operation.matrix:
-            if kind == V1RunKind.JOB:
-                meta_info[META_HAS_JOBS] = True
-            elif kind == V1RunKind.SERVICE:
-                meta_info[META_HAS_SERVICES] = True
-            elif kind == V1RunKind.DAG:
-                meta_info[META_HAS_DAGS] = True
+            if kind in PIPELINE_KIND_FLAGS:
+                meta_info[PIPELINE_KIND_FLAGS[kind]] = True
             kind = V1RunKind.MATRIX
             runtime = compiled_operation.matrix.kind
 

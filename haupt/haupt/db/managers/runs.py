@@ -8,7 +8,14 @@ from clipped.utils.names import generate_name
 from haupt.common.authentication.base import is_normal_user
 from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
-from polyaxon._constants.metadata import META_ANCHOR
+from polyaxon._constants.metadata import (
+    META_ANCHOR,
+    META_HAS_DAGS,
+    META_HAS_JOBS,
+    META_HAS_MATRICES,
+    META_HAS_SCHEDULES,
+    META_HAS_SERVICES,
+)
 from polyaxon.schemas import (
     LifeCycle,
     ManagedBy,
@@ -18,6 +25,16 @@ from polyaxon.schemas import (
     V1StatusCondition,
     V1Statuses,
 )
+
+
+# The flag a pipeline sets for each kind of run it holds
+PIPELINE_KIND_FLAGS = {
+    V1RunKind.JOB: META_HAS_JOBS,
+    V1RunKind.SERVICE: META_HAS_SERVICES,
+    V1RunKind.DAG: META_HAS_DAGS,
+    V1RunKind.MATRIX: META_HAS_MATRICES,
+    V1RunKind.SCHEDULE: META_HAS_SCHEDULES,
+}
 
 
 def add_run_contributors(

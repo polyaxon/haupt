@@ -33,7 +33,13 @@ from haupt.db.queries.artifacts import project_runs_artifacts
 from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon import settings as polyaxon_settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
-from polyaxon._constants.metadata import META_ANCHOR, META_UPLOAD_ARTIFACTS
+from polyaxon._constants.metadata import (
+    META_ANCHOR,
+    META_HAS_DAGS,
+    META_HAS_JOBS,
+    META_HAS_SERVICES,
+    META_UPLOAD_ARTIFACTS,
+)
 from polyaxon._polyaxonfile import (
     CompiledOperationSpecification,
     OperationSpecification,
@@ -3145,11 +3151,11 @@ class TestProjectRunsCreateViewV1(BaseTest):
             }
         )
 
-    def _create_child(self, pipeline):
+    def _create_child(self, pipeline, run=None):
         return self._create(
             {
                 "content": self._content(
-                    {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+                    run or {"kind": V1RunKind.JOB, "container": {"image": "test"}}
                 ),
                 "pipeline": pipeline.uuid.hex,
             }
@@ -3183,6 +3189,40 @@ class TestProjectRunsCreateViewV1(BaseTest):
         send.assert_not_called()
         pipeline.refresh_from_db()
         assert pipeline.status == V1Statuses.RUNNING
+
+    def test_manual_pipeline_flags_the_kinds_of_its_runs(self):
+        anchor = self._anchor()
+        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
+        self._create_child(pipeline, run={"kind": V1RunKind.DAG})
+
+        # Its compile flags the runs it holds: the anchor and a nested DAG
+        pipeline = self._prepare(pipeline)
+        assert pipeline.status == V1Statuses.COMPILED, pipeline.status_conditions
+        assert pipeline.meta_info[META_HAS_JOBS] is True
+        assert pipeline.meta_info[META_HAS_DAGS] is True
+
+        # A run of another kind adds its flag when it compiles
+        service = self._create_child(
+            pipeline,
+            run={
+                "kind": V1RunKind.SERVICE,
+                "container": {"image": "test"},
+                "ports": [8000],
+            },
+        )
+        service = self._prepare(service)
+        assert service.status == V1Statuses.COMPILED, service.status_conditions
+        pipeline.refresh_from_db()
+        assert pipeline.meta_info[META_HAS_SERVICES] is True
+        assert pipeline.meta_info[META_HAS_JOBS] is True
+        assert pipeline.meta_info[META_ANCHOR] == anchor.uuid.hex
+
+        # A run of a flagged kind doesn't lock the pipeline again
+        job = self._create_child(pipeline)
+        with patch("haupt.orchestration.scheduler.resolver.transaction") as tx:
+            job = self._prepare(job)
+        assert job.status == V1Statuses.COMPILED, job.status_conditions
+        tx.atomic.assert_not_called()
 
     def test_create_manual_pipeline_with_a_tracked_anchor(self):
         # A local script's tracked run anchors a pipeline, and its remote calls join

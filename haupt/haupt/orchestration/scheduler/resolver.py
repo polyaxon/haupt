@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Count, Q, QuerySet
 from django.utils.timezone import now
 
@@ -19,7 +20,7 @@ from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
 from haupt.db.managers.artifacts import set_artifacts
 from haupt.db.managers.cache import get_run_state
-from haupt.db.managers.runs import get_pipeline_anchor
+from haupt.db.managers.runs import PIPELINE_KIND_FLAGS, get_pipeline_anchor
 from haupt.db.managers.statuses import new_run_status
 from haupt.db.managers.versions import get_component_version_state
 from haupt.db.query_managers.run import RunsOfflineFilter
@@ -35,13 +36,8 @@ from polyaxon._constants.metadata import (
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
     META_EDGE,
-    META_HAS_DAGS,
     META_HAS_DOWNSTREAM_EVENTS_TRIGGER,
     META_HAS_EARLY_STOPPING,
-    META_HAS_JOBS,
-    META_HAS_MATRICES,
-    META_HAS_SCHEDULES,
-    META_HAS_SERVICES,
     META_IS_EXTERNAL,
     META_PORTS,
     META_REWRITE_PATH,
@@ -613,7 +609,7 @@ class SchedulingResolver(resolver.BaseResolver):
             }
 
     def _get_meta_artifacts_presets(self) -> List:
-        self._pass_down_pipeline_uploads()
+        self._join_manual_pipeline()
         if not self.run.meta_info or META_COPY_ARTIFACTS not in self.run.meta_info:
             return []
 
@@ -641,13 +637,41 @@ class SchedulingResolver(resolver.BaseResolver):
         meta_info = self.run.meta_info or {}
         return meta_info.get(META_DESTINATION_IMAGE)
 
-    def _pass_down_pipeline_uploads(self):
+    def _join_manual_pipeline(self):
         # A manual pipeline's runs copy its anchor's uploads on their first prepare,
-        # as a DAG's ops do when the DAG creates them
+        # as a DAG's ops do when the DAG creates them, and flag their kind on it
         pipeline = self.run.pipeline if self.run.status == V1Statuses.CREATED else None
         if pipeline and pipeline.is_manual_pipeline:
             meta_info = self._pass_down_uploaded_artifacts(pipeline)
             self.run.meta_info = meta_info | (self.run.meta_info or {})
+            flag = PIPELINE_KIND_FLAGS.get(self.run.kind)
+            if flag and not pipeline.meta_info.get(flag):
+                self._flag_pipeline_kinds(pipeline)
+
+    @staticmethod
+    def _flag_pipeline_kinds(pipeline: BaseRun):
+        # The UI lists a pipeline's runs by the kinds it flags, which a DAG sets when it
+        # creates its ops. A manual pipeline reads its runs' kinds under a lock: its
+        # compile may have saved over a run's flag, and runs joining at once must not
+        # drop each other's.
+        with transaction.atomic():
+            meta_info = (
+                Models.Run.objects.select_for_update()
+                .values_list("meta_info", flat=True)
+                .get(id=pipeline.id)
+            )
+            kinds = (
+                Models.Run.objects.filter(pipeline_id=pipeline.id)
+                .order_by()
+                .values_list("kind", flat=True)
+                .distinct()
+            )
+            flags = {PIPELINE_KIND_FLAGS[k] for k in kinds if k in PIPELINE_KIND_FLAGS}
+            if all(meta_info.get(f) for f in flags):
+                return
+            meta_info |= dict.fromkeys(flags, True)
+            Models.Run.objects.filter(id=pipeline.id).update(meta_info=meta_info)
+        pipeline.meta_info = meta_info
 
     def resolve_presets(self):
         for preset in self._get_meta_artifacts_presets():
@@ -794,6 +818,9 @@ class SchedulingResolver(resolver.BaseResolver):
 
         self.run.content = self.compiled_operation.to_json()
         self.run.save(update_fields=update_fields)
+        if self.run.is_manual_pipeline:
+            # After the save, which writes over flags its runs set meanwhile
+            self._flag_pipeline_kinds(self.run)
         self._resolve_artifacts_lineage_state()
 
     @classmethod
@@ -801,11 +828,7 @@ class SchedulingResolver(resolver.BaseResolver):
         cls, run: BaseRun, compiled_operation: V1CompiledOperation
     ) -> BaseRun:
         run_config = compiled_operation.run  # type: V1Dag
-        has_jobs = False
-        has_services = False
-        has_dags = False
-        has_matrices = False
-        has_schedules = False
+        kinds = set()
 
         def get_upstream_op_params(op_dag_spec: DagOpSpec):
             if not op_dag_spec.upstream:
@@ -915,16 +938,7 @@ class SchedulingResolver(resolver.BaseResolver):
                             break
 
                 # Add meta information
-                if not has_jobs and runs_by_names[op_name].instance.is_job:
-                    has_jobs = True
-                if not has_services and runs_by_names[op_name].instance.is_service:
-                    has_services = True
-                if not has_dags and runs_by_names[op_name].instance.is_dag:
-                    has_dags = True
-                if not has_matrices and runs_by_names[op_name].instance.is_matrix:
-                    has_matrices = True
-                if not has_schedules and runs_by_names[op_name].instance.is_schedule:
-                    has_schedules = True
+                kinds.add(runs_by_names[op_name].instance.kind)
 
                 # Setting tags by op names
                 tags = runs_by_names[op_name].instance.tags
@@ -949,16 +963,9 @@ class SchedulingResolver(resolver.BaseResolver):
             Models.RunEdge.objects.bulk_create(run_edges)
 
         # Add meta to pipeline
-        if has_jobs:
-            run.meta_info[META_HAS_JOBS] = has_jobs
-        if has_services:
-            run.meta_info[META_HAS_SERVICES] = has_services
-        if has_dags:
-            run.meta_info[META_HAS_DAGS] = has_dags
-        if has_matrices:
-            run.meta_info[META_HAS_MATRICES] = has_matrices
-        if has_schedules:
-            run.meta_info[META_HAS_SCHEDULES] = has_schedules
+        for kind, flag in PIPELINE_KIND_FLAGS.items():
+            if kind in kinds:
+                run.meta_info[flag] = True
 
         return run
 
