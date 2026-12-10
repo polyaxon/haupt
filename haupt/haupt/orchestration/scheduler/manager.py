@@ -1431,6 +1431,10 @@ class SchedulingManager:
 
         reason = "SchedulerCheckPipeline"
         anchor = get_pipeline_anchor(run)
+        if anchor and anchor.pipeline_id != run.id:
+            # The anchor joins when the pipeline compiles, and its completion checks the
+            # pipeline again; until then nothing is decided
+            return
         pipeline_done = is_pipeline_done(run)
         if anchor and LifeCycle.is_done(anchor.status) and not pipeline_done:
             # Nothing waits on these runs once the anchor is done; idle ones stop

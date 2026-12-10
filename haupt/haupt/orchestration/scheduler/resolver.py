@@ -613,6 +613,7 @@ class SchedulingResolver(resolver.BaseResolver):
             }
 
     def _get_meta_artifacts_presets(self) -> List:
+        self._pass_down_pipeline_uploads()
         if not self.run.meta_info or META_COPY_ARTIFACTS not in self.run.meta_info:
             return []
 
@@ -649,7 +650,6 @@ class SchedulingResolver(resolver.BaseResolver):
             self.run.meta_info = meta_info | (self.run.meta_info or {})
 
     def resolve_presets(self):
-        self._pass_down_pipeline_uploads()
         for preset in self._get_meta_artifacts_presets():
             self.compiled_operation = CompiledOperationSpecification.apply_preset(
                 config=self.compiled_operation, preset=preset
@@ -1381,8 +1381,9 @@ class SchedulingResolver(resolver.BaseResolver):
             return False
 
         if not compiled_operation.cache or compiled_operation.cache.disable is None:
-            # Cache is disabled by default for independent ops
-            if not run.pipeline_id:
+            # Cache is disabled by default for independent ops and for the runs a
+            # manual pipeline gets from the API
+            if not run.pipeline_id or run.pipeline.is_manual_pipeline:
                 return False
             # Cache is disabled by default for schedules
             if run.is_schedule:
