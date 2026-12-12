@@ -7,10 +7,7 @@ from haupt.db.managers.live_state import delete_in_progress_run
 from haupt.db.managers.runs import add_run_contributors
 from haupt.db.managers.statuses import bulk_new_run_status
 from haupt.orchestration.scheduler.manager import SchedulingManager
-from polyaxon._constants.metadata import (
-    META_HAS_DOWNSTREAM_EVENTS_TRIGGER,
-    META_UPLOAD_ARTIFACTS,
-)
+from polyaxon._constants.metadata import META_HAS_DOWNSTREAM_EVENTS_TRIGGER
 from polyaxon.schemas import (
     LifeCycle,
     ManagedBy,
@@ -71,8 +68,7 @@ class APIHandler:
                 not eager
                 and event.instance.cloning_kind is None
                 and event.instance.status != V1Statuses.RESUMING
-                and event.instance.meta_info is not None
-                and META_UPLOAD_ARTIFACTS in event.instance.meta_info
+                and event.instance.pending == V1RunPending.UPLOAD
             ):
                 # Since we are uploading a run, we should automatically resolve the agent if provided
                 eager = True

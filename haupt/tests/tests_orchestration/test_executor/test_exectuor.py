@@ -7,6 +7,7 @@ from haupt.common import auditor
 from haupt.common.events.registry import run as run_events
 from haupt.orchestration import executor
 from haupt.orchestration.executor.handlers import APIHandler
+from polyaxon._constants.metadata import META_UPLOAD_ARTIFACTS
 from polyaxon.schemas import ManagedBy, V1RunPending
 
 
@@ -158,6 +159,41 @@ class TestExecutorHandlers(TestCase):
         )
         APIHandler.handle_run_created(DummyWorkers, event=event)
         assert States.workers["task"] == SchedulerCeleryTasks.RUNS_PREPARE
+
+    @patch("haupt.orchestration.executor.handlers.conf.get", return_value=True)
+    def test_create_run_handler_upload_is_eager(self, _):
+        data = {"id": 1, "managed_by": ManagedBy.AGENT, "pipeline_id": None}
+        # A mount (no meta) and `polyaxon run -u` (meta) compile in the request
+        for meta_info in [None, {META_UPLOAD_ARTIFACTS: "uploads"}]:
+            States.workers = None
+            event = MagicMock(
+                data=data,
+                instance=MagicMock(
+                    managed_by=ManagedBy.AGENT,
+                    meta_info=meta_info,
+                    pending=V1RunPending.UPLOAD,
+                    pipeline_id=None,
+                    cloning_kind=None,
+                ),
+            )
+            APIHandler.handle_run_created(DummyWorkers, event=event)
+            assert States.workers["task"] == SchedulerCeleryTasks.RUNS_PREPARE
+            assert States.workers["delay"] is False
+
+        # A run without an upload still goes to the scheduler
+        States.workers = None
+        event = MagicMock(
+            data=data,
+            instance=MagicMock(
+                managed_by=ManagedBy.AGENT,
+                meta_info=None,
+                pending=None,
+                pipeline_id=None,
+                cloning_kind=None,
+            ),
+        )
+        APIHandler.handle_run_created(DummyWorkers, event=event)
+        assert States.workers["delay"] is True
 
     def test_stop_run_handler_managed_run(self):
         States.workers = None
