@@ -1,9 +1,12 @@
+from unittest.mock import patch
+
 from django.test import TestCase
 
 from haupt.db.factories.projects import ProjectFactory
 from haupt.db.factories.runs import RunFactory
 from haupt.db.factories.users import UserFactory
-from haupt.db.managers.statuses import new_run_status
+from haupt.db.managers.statuses import new_run_status, new_run_stopping_status
+from haupt.db.models.runs import Run
 from polyaxon.schemas import V1StatusCondition, V1Statuses
 
 
@@ -325,3 +328,54 @@ class TestStatuses(TestCase):
         assert self.run.status_conditions[5]["type"] == V1Statuses.STOPPED
         assert self.run.status_conditions[5]["message"] == "some error"
         assert self.run.status_conditions[5]["reason"] == "Run failed"
+
+    @patch("haupt.common.auditor.record")
+    def test_stale_copy_keeps_the_stop(self, auditor_record):
+        # The scheduler loaded the run before the API stopped it
+        stale = Run.objects.get(pk=self.run.pk)
+        assert new_run_stopping_status(self.run, message="stop") is True
+        self.run.refresh_from_db()
+        assert self.run.status == V1Statuses.STOPPED
+        conditions = self.run.status_conditions
+        auditor_record.reset_mock()
+
+        new_run_status(
+            stale,
+            condition=V1StatusCondition.get_condition(
+                type=V1Statuses.COMPILED, status=True, reason="SchedulerPrepare"
+            ),
+        )
+        # The scheduler's copy sees the stop, so it won't start the run
+        assert stale.status == V1Statuses.STOPPED
+        assert auditor_record.call_count == 0
+        self.run.refresh_from_db()
+        assert self.run.status == V1Statuses.STOPPED
+        assert self.run.status_conditions == conditions
+
+    @patch("haupt.common.auditor.record")
+    def test_stale_copy_keeps_stopping(self, auditor_record):
+        new_run_status(
+            self.run,
+            condition=V1StatusCondition.get_condition(
+                type=V1Statuses.RUNNING, status=True, reason="foo"
+            ),
+        )
+        # The agent loaded the run before the API asked to stop it
+        stale = Run.objects.get(pk=self.run.pk)
+        assert new_run_stopping_status(self.run, message="stop") is True
+        self.run.refresh_from_db()
+        assert self.run.status == V1Statuses.STOPPING
+        conditions = self.run.status_conditions
+        auditor_record.reset_mock()
+
+        new_run_status(
+            stale,
+            condition=V1StatusCondition.get_condition(
+                type=V1Statuses.RUNNING, status=True, reason="foo", message="still"
+            ),
+        )
+        assert stale.status == V1Statuses.STOPPING
+        assert auditor_record.call_count == 0
+        self.run.refresh_from_db()
+        assert self.run.status == V1Statuses.STOPPING
+        assert self.run.status_conditions == conditions

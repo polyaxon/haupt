@@ -1,5 +1,7 @@
 from typing import Any, Dict, List, Optional
 
+from django.db import transaction
+
 from clipped.utils.lists import to_list
 from clipped.utils.tz import now
 from haupt.common import auditor
@@ -54,12 +56,25 @@ def set_entity_status(entity, condition: V1StatusCondition):
     return entity
 
 
+@transaction.atomic
 def new_status(
     entity,
     condition: V1StatusCondition,
     additional_fields: Optional[List[str]] = None,
     force: bool = False,
 ):
+    # The entity may be a stale copy: decide on the saved status
+    entity.refresh_from_db(
+        fields=[
+            "status_conditions",
+            "status",
+            "started_at",
+            "finished_at",
+            "wait_time",
+            "duration",
+        ],
+        from_queryset=entity.__class__.all.select_for_update(),
+    )
     previous_status = entity.status
     if condition.type == V1Statuses.CREATED:
         return previous_status
