@@ -4,6 +4,14 @@ from unittest import TestCase
 from clipped.compact.pydantic import ValidationError
 from haupt.schemas.platform_config import PlatformConfig
 from polyaxon._config.reader import ConfigReader
+from polyaxon._config.spec import ConfigSpec
+
+
+# The server reads its own config files, even with file reads off
+CONFIG_FILE = ConfigSpec(
+    "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+    allow_files=True,
+)
 
 
 class TestConfigReader(TestCase):
@@ -13,7 +21,7 @@ class TestConfigReader(TestCase):
         config = ConfigReader.read_configs(
             [
                 os.environ,
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
             ]
         )
         config = PlatformConfig.from_dict(config.data)
@@ -25,7 +33,7 @@ class TestConfigReader(TestCase):
         config = ConfigReader.read_configs(
             [
                 os.environ,
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
             ]
         )
         config = PlatformConfig.from_dict(config.data)
@@ -35,7 +43,7 @@ class TestConfigReader(TestCase):
         config = ConfigReader.read_configs(
             [
                 os.environ,
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
                 {"POLYAXON_BROKER_BACKEND": "redis"},
             ]
         )
@@ -48,7 +56,7 @@ class TestConfigReader(TestCase):
         config = ConfigReader.read_configs(
             [
                 os.environ,
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
                 {
                     "POLYAXON_BROKER_BACKEND": "redis",
                     "POLYAXON_REDIS_CELERY_BROKER_URL": "foo",
@@ -61,7 +69,7 @@ class TestConfigReader(TestCase):
         config = ConfigReader.read_configs(
             [
                 os.environ,
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
                 {
                     "POLYAXON_REDIS_PROTOCOL": "rediss",
                     "POLYAXON_BROKER_BACKEND": "redis",
@@ -75,7 +83,7 @@ class TestConfigReader(TestCase):
         config = ConfigReader.read_configs(
             [
                 os.environ,
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
                 {
                     "POLYAXON_BROKER_BACKEND": "redis",
                     "POLYAXON_REDIS_CELERY_BROKER_URL": "foo",
@@ -124,7 +132,7 @@ class TestConfigReader(TestCase):
                 config = ConfigReader.read_configs(
                     [
                         os.environ,
-                        "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                        CONFIG_FILE,
                         rabbitmq_config,
                     ]
                 )
@@ -134,7 +142,7 @@ class TestConfigReader(TestCase):
     def test_get_throttle_rates(self):
         config = ConfigReader.read_configs(
             [
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
                 {
                     "POLYAXON_ENVIRONMENT": "testing",
                     "POLYAXON_THROTTLE_RATES_RUN_CREATE": "600",

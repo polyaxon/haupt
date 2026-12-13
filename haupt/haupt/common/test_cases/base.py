@@ -1,4 +1,6 @@
+import os
 import tempfile
+from typing import Tuple
 
 from django.conf import settings
 from django.core.cache import cache
@@ -30,6 +32,21 @@ class PolyaxonBaseTest(TestCase):
                 self.worker_send[name] = {"args": args, "kwargs": kwargs, "opts": opts}
 
         current_app.send_task = send_task
+
+    @staticmethod
+    def write_server_files(content: str) -> Tuple[str, str, str]:
+        """Writes `content` to a file, and a python module that creates a marker
+        file when imported. Returns the file, module and marker paths.
+        """
+        dirname = tempfile.mkdtemp()
+        filepath = os.path.join(dirname, "content.yaml")
+        with open(filepath, "w") as f:
+            f.write(content)
+        marker = os.path.join(dirname, "imported")
+        module_path = os.path.join(dirname, "side_effect.py")
+        with open(module_path, "w") as f:
+            f.write("open({!r}, 'w').close()\n".format(marker))
+        return filepath, module_path, marker
 
 
 class PolyaxonBaseTestSerializer(PolyaxonBaseTest):

@@ -3,6 +3,14 @@ from unittest import TestCase
 from haupt.common.settings.celery import set_celery
 from haupt.schemas.platform_config import PlatformConfig
 from polyaxon._config.reader import ConfigReader
+from polyaxon._config.spec import ConfigSpec
+
+
+# The server reads its own config files, even with file reads off
+CONFIG_FILE = ConfigSpec(
+    "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+    allow_files=True,
+)
 
 
 class TestSetCelery(TestCase):
@@ -11,7 +19,7 @@ class TestSetCelery(TestCase):
         # No `os.environ`: container test runs set `POLYAXON_BROKER_BACKEND`.
         config = ConfigReader.read_configs(
             [
-                "./tests/tests_common/fixtures_static/configs/non_opt_config_tests.json",
+                CONFIG_FILE,
                 {"POLYAXON_ENVIRONMENT": "testing", **config_values},
             ]
         )

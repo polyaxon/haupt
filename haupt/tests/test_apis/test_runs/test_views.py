@@ -1,5 +1,6 @@
 from datetime import timedelta
 from itertools import product
+import os
 import pytest
 from unittest.mock import patch
 
@@ -397,6 +398,18 @@ class TestRestartRunViewV1(BaseRerunRunApi):
 
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
         assert workers_send.call_count == 0
+        assert self.queryset.count() == 1
+
+    def test_restart_with_a_server_path_as_content(self):
+        filepath, module_path, marker = self.write_server_files(
+            '{"trigger": "all_succeeded"}'
+        )
+        for content in [filepath, module_path]:
+            with patch("haupt.common.workers.send") as workers_send:
+                resp = self.client.post(self.url + "restart/", {"content": content})
+            assert resp.status_code == status.HTTP_400_BAD_REQUEST
+            assert workers_send.call_count == 0
+        assert not os.path.exists(marker)
         assert self.queryset.count() == 1
 
     def test_restart_recompile_override_config_raises(self):

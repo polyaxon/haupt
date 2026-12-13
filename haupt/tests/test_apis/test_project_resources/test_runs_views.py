@@ -1,4 +1,5 @@
 from datetime import timedelta
+import os
 import pytest
 from unittest.mock import patch
 import uuid
@@ -2658,6 +2659,24 @@ class TestProjectRunsCreateViewV1(BaseTest):
         data = {"content": "bar"}
         resp = self.client.post(self.url, data)
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_create_with_a_server_path_as_content(self):
+        filepath, module_path, marker = self.write_server_files(
+            orjson_dumps(
+                {
+                    "version": 1.1,
+                    "kind": "operation",
+                    "component": {
+                        "run": {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+                    },
+                }
+            )
+        )
+        for content in [filepath, module_path]:
+            resp = self.client.post(self.url, {"content": content})
+            assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert not os.path.exists(marker)
+        assert Run.objects.count() == 0
 
     def test_create(self):
         resp = self.client.post(self.url)
