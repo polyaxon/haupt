@@ -8,6 +8,7 @@ from django.utils.timezone import now
 from haupt.db.factories.projects import ProjectFactory
 from haupt.db.factories.runs import RunFactory
 from haupt.db.managers.agents import (
+    check_controllers,
     get_agent_state,
     get_annotated_controllers,
     get_annotated_pipelines,
@@ -20,7 +21,14 @@ from polyaxon import _operations, settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
 from polyaxon._schemas.agent import AgentConfig
 from polyaxon._utils.fqn_utils import get_run_instance
-from polyaxon.schemas import LiveState, ManagedBy, V1Environment, V1RunKind, V1Statuses
+from polyaxon.schemas import (
+    LiveState,
+    ManagedBy,
+    V1Environment,
+    V1RunKind,
+    V1RunPending,
+    V1Statuses,
+)
 
 
 class TestAgentState(TestCase):
@@ -494,6 +502,58 @@ class TestAgentState(TestCase):
         assert list(queues) == [
             (pipeline2.id, 19, 0),
         ]
+
+    def test_job_controller_queues_only_ready_children(self):
+        project = ProjectFactory()
+        owner = RunFactory(
+            project=project,
+            kind=V1RunKind.JOB,
+            status=V1Statuses.RUNNING,
+            meta_info={"concurrency": "unrelated"},
+        )
+        RunFactory(project=project, kind=V1RunKind.JOB, status=V1Statuses.RUNNING)
+        child_kwargs = dict(
+            project=project,
+            kind=V1RunKind.JOB,
+            pipeline=owner,
+            controller=owner,
+            status=V1Statuses.COMPILED,
+        )
+        ready = RunFactory(**child_kwargs)
+        pending = RunFactory(**child_kwargs, pending=V1RunPending.APPROVAL)
+        Run.objects.filter(project=project).update(managed_by=ManagedBy.AGENT)
+
+        assert list(get_annotated_controllers()) == [(owner.id, None, 0)]
+        check_controllers(max_budget=2)
+        owner.refresh_from_db()
+        ready.refresh_from_db()
+        pending.refresh_from_db()
+        assert owner.status == V1Statuses.RUNNING
+        assert ready.status == V1Statuses.QUEUED
+        assert pending.status == V1Statuses.COMPILED
+
+    def test_only_a_running_top_level_service_can_control_children(self):
+        project = ProjectFactory()
+        service = RunFactory(
+            project=project, kind=V1RunKind.SERVICE, status=V1Statuses.RUNNING
+        )
+        RunFactory(
+            project=project,
+            kind=V1RunKind.JOB,
+            pipeline=service,
+            controller=service,
+            status=V1Statuses.COMPILED,
+        )
+        Run.objects.filter(project=project).update(managed_by=ManagedBy.AGENT)
+        assert list(get_annotated_controllers()) == [(service.id, None, 0)]
+
+        dag = RunFactory(project=project, kind=V1RunKind.DAG)
+        Run.objects.filter(id=service.id).update(pipeline=dag)
+        assert not get_annotated_controllers()
+        Run.objects.filter(id=service.id).update(
+            pipeline=None, status=V1Statuses.STOPPING
+        )
+        assert not get_annotated_controllers()
 
     def test_get_annotated_pipelines(self):
         project = ProjectFactory()
