@@ -8,14 +8,22 @@ from haupt.db.factories.projects import ProjectFactory
 from haupt.db.factories.runs import RunFactory
 from haupt.db.factories.users import UserFactory
 from haupt.orchestration import operations
-from polyaxon._constants.metadata import META_COPY_ARTIFACTS, META_UPLOAD_ARTIFACTS
+from polyaxon._constants.metadata import (
+    META_COPY_ARTIFACTS,
+    META_UPLOAD_ARTIFACTS,
+)
 from polyaxon._polyaxonfile import (
     CompiledOperationSpecification,
     OperationSpecification,
 )
 from polyaxon._utils.fixtures import get_fxt_job_with_inputs
 from polyaxon.exceptions import PolyaxonSchemaError
-from polyaxon.schemas import V1CloningKind, V1CompiledOperation, V1Statuses
+from polyaxon.schemas import (
+    V1CloningKind,
+    V1CompiledOperation,
+    V1Param,
+    V1Statuses,
+)
 
 
 def get_templated_job(name):
@@ -337,6 +345,32 @@ class TestRunManager(TestCase):
         assert run.inputs == {"image": "foo/bar"}
         assert run.cloning_kind == V1CloningKind.COPY
         assert run.original == self.run
+
+    @patch("haupt.common.auditor.record")
+    def test_verbatim_params_survive_storage_and_prepare(self, auditor_record):
+        values = get_fxt_job_with_inputs()
+        values["params"]["cfg"] = {"value": {"id": "123"}, "verbatim": True}
+        values["params"]["tag"] = {"value": None, "verbatim": True}
+        values["component"]["inputs"] += [
+            {"name": "cfg", "type": "dict"},
+            {"name": "tag", "type": "str", "isOptional": True},
+        ]
+        run = operations.init_and_save_run(
+            project_id=self.project.id,
+            op_spec=OperationSpecification.read(values=values),
+            user_id=self.user.id,
+        )
+        run.refresh_from_db()
+
+        params = {k: V1Param.read(v) for k, v in run.params.items()}
+        assert params["cfg"] == V1Param(value={"id": "123"}, verbatim=True)
+        assert params["tag"] == V1Param(value=None, verbatim=True)
+        # Prepare applies the stored params to the stored spec
+        compiled = V1CompiledOperation.read(run.content)
+        compiled.apply_params(params=params)
+        compiled = CompiledOperationSpecification.apply_operation_contexts(compiled)
+        inputs = {io.name: io.value for io in compiled.inputs}
+        assert inputs["cfg"] == {"id": "123"}
 
     @patch("haupt.common.auditor.record")
     def test_resume_run(self, auditor_record):

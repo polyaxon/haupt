@@ -1615,6 +1615,7 @@ class TestStopRunViewV1(BaseTestRunApi):
             V1Statuses.CREATED,
         }
         run3.status = V1Statuses.RUNNING
+        run3.managed_by = ManagedBy.AGENT
         run3.save()
         with patch("haupt.common.workers.send") as workers_send:
             resp = self.client.post(self.url)
@@ -1626,6 +1627,37 @@ class TestStopRunViewV1(BaseTestRunApi):
             V1Statuses.STOPPING,
             V1Statuses.STOPPED,
         }
+
+    def test_stop_pipeline_stops_unmanaged_runs_at_once(self):
+        # No agent stops a run it doesn't manage, such as a local call's anchor
+        last_run = self.queryset.last()
+        last_run.managed_by = ManagedBy.AGENT
+        last_run.kind = V1RunKind.DAG
+        last_run.status = V1Statuses.RUNNING
+        last_run.save()
+        anchor = RunFactory(
+            project=self.project,
+            user=self.user,
+            pipeline=last_run,
+            status=V1Statuses.RUNNING,
+        )
+        op = RunFactory(
+            project=self.project,
+            user=self.user,
+            pipeline=last_run,
+            status=V1Statuses.RUNNING,
+            managed_by=ManagedBy.AGENT,
+            raw_content="test",
+        )
+        with patch("haupt.common.workers.send"):
+            resp = self.client.post(self.url)
+        assert resp.status_code == status.HTTP_200_OK
+        anchor.refresh_from_db()
+        op.refresh_from_db()
+        last_run.refresh_from_db()
+        assert anchor.status == V1Statuses.STOPPED
+        assert op.status == V1Statuses.STOPPING
+        assert last_run.status == V1Statuses.STOPPING
 
     def test_stop_pipeline_matrix_safe_stop(self):
         assert self.queryset.count() == 1
@@ -1679,6 +1711,7 @@ class TestStopRunViewV1(BaseTestRunApi):
             V1Statuses.CREATED,
         }
         run3.status = V1Statuses.RUNNING
+        run3.managed_by = ManagedBy.AGENT
         run3.save()
         with patch("haupt.common.workers.send") as workers_send:
             resp = self.client.post(self.url)

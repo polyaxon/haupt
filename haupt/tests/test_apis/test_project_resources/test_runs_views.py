@@ -21,6 +21,7 @@ from haupt.apis.serializers.runs import (
     OfflineRunSerializer,
     OperationCreateSerializer,
 )
+from haupt.background.celeryp.tasks import SchedulerCeleryTasks
 from haupt.db.factories.artifacts import ArtifactFactory
 from haupt.db.factories.projects import ProjectFactory
 from haupt.db.factories.runs import RunFactory
@@ -29,8 +30,10 @@ from haupt.db.managers.live_state import archive_run, restore_run
 from haupt.db.models.artifacts import Artifact, ArtifactLineage
 from haupt.db.models.bookmarks import Bookmark
 from haupt.db.models.projects import Project
+from haupt.db.models.run_edges import RunEdge
 from haupt.db.models.runs import Run
 from haupt.db.queries.artifacts import project_runs_artifacts
+from haupt.orchestration import operations
 from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon import settings as polyaxon_settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
@@ -52,6 +55,7 @@ from polyaxon.schemas import (
     ManagedBy,
     V1CloningKind,
     V1MatrixKind,
+    V1RunEdgeKind,
     V1RunKind,
     V1RunPending,
     V1Statuses,
@@ -3170,15 +3174,16 @@ class TestProjectRunsCreateViewV1(BaseTest):
             }
         )
 
-    def _create_child(self, pipeline, run=None):
-        return self._create(
-            {
-                "content": self._content(
-                    run or {"kind": V1RunKind.JOB, "container": {"image": "test"}}
-                ),
-                "pipeline": pipeline.uuid.hex,
-            }
-        )
+    def _create_child(self, pipeline, run=None, upstream=None):
+        data = {
+            "content": self._content(
+                run or {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+            ),
+            "pipeline": pipeline.uuid.hex,
+        }
+        if upstream:
+            data["upstream"] = upstream.uuid.hex
+        return self._create(data)
 
     def test_create_manual_pipeline(self):
         anchor = self._anchor(meta_info={META_UPLOAD_ARTIFACTS: "code"})
@@ -3254,6 +3259,272 @@ class TestProjectRunsCreateViewV1(BaseTest):
         anchor.refresh_from_db()
         assert anchor.pipeline_id == pipeline.id
 
+    def test_manual_pipeline_runs_take_its_settings(self):
+        anchor = self._anchor()
+        pipeline = self._create(
+            {
+                "content": orjson_dumps(
+                    {
+                        "queue": "agent/q",
+                        "termination": {"maxRetries": 2},
+                        "run": {"kind": V1RunKind.DAG},
+                    }
+                ),
+                "meta_info": {META_ANCHOR: anchor.uuid.hex},
+            }
+        )
+        # A run takes what it doesn't set
+        child = self._prepare(self._create_child(pipeline))
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "queue": "agent/other",
+            "termination": {"maxRetries": 1},
+            "component": {"run": job},
+        }
+        own = self._create(
+            {"content": orjson_dumps(content), "pipeline": pipeline.uuid.hex}
+        )
+        own = self._prepare(own)
+        for run in (child, own):
+            assert run.status == V1Statuses.COMPILED, run.status_conditions
+        child = CompiledOperationSpecification.read(child.content)
+        assert (child.queue, child.termination.max_retries) == ("agent/q", 2)
+        own = CompiledOperationSpecification.read(own.content)
+        assert (own.queue, own.termination.max_retries) == ("agent/other", 1)
+
+    def test_nested_calls_link_their_caller(self):
+        anchor = self._anchor()
+        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
+        # The anchor calls before the pipeline compiles, so before it joins
+        child = self._create_child(pipeline, upstream=anchor)
+        grandchild = self._create_child(pipeline, upstream=child)
+        edges = RunEdge.objects.filter(kind=V1RunEdgeKind.CALL)
+        assert set(edges.values_list("upstream_id", "downstream_id")) == {
+            (anchor.id, child.id),
+            (child.id, grandchild.id),
+        }
+
+        # Only the anchor or one of the pipeline's runs, and only with a pipeline
+        outsider = self._anchor()
+        runs = Run.objects.count()
+        job = self._content({"kind": V1RunKind.JOB, "container": {"image": "test"}})
+        for data in [
+            {"pipeline": pipeline.uuid.hex, "upstream": outsider.uuid.hex},
+            {"pipeline": pipeline.uuid.hex, "upstream": uuid.uuid4().hex},
+            {"upstream": anchor.uuid.hex},
+        ]:
+            resp = self._post({"content": job, **data})
+            assert resp.status_code == status.HTTP_400_BAD_REQUEST, data
+        assert Run.objects.count() == runs
+        assert edges.count() == 2
+
+    def test_done_callers_leave_their_calls_to_the_pipeline(self):
+        anchor = self._anchor()
+        pipeline = self._prepare(self._create_manual_pipeline(anchor.uuid.hex))
+        # A `.submit()` the anchor never collected, and one by a caller that failed
+        submitted = self._create_child(pipeline, upstream=anchor)
+        middle = self._create_child(pipeline, upstream=anchor)
+        train = self._create_child(pipeline, upstream=middle)
+        Run.objects.filter(id=middle.id).update(status=V1Statuses.FAILED)
+        Run.objects.filter(id=anchor.id).update(status=V1Statuses.SUCCEEDED)
+
+        # Call edges don't schedule: each check goes to the pipeline, which stops
+        # what's left once its anchor is done
+        for caller in [middle, anchor]:
+            with patch("haupt.orchestration.scheduler.manager.workers.send") as send:
+                SchedulingManager.runs_notify_done(run_id=caller.id)
+            assert [(c.args[0], c.kwargs["kwargs"]) for c in send.call_args_list] == [
+                (SchedulerCeleryTasks.RUNS_CHECK_PIPELINE, {"run_id": pipeline.id})
+            ]
+        assert set(
+            Run.objects.filter(id__in=[submitted.id, train.id]).values_list(
+                "status", flat=True
+            )
+        ) == {V1Statuses.CREATED}
+
+    def test_dag_ops_take_its_settings(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        dag = {
+            "kind": V1RunKind.DAG,
+            "environment": {"labels": {"team": "ml"}},
+            "volumes": [{"name": "data", "emptyDir": {}}],
+            "operations": [{"name": "op", "component": {"run": job}}],
+        }
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "queue": "agent/q",
+            "cache": {"disable": True},
+            "termination": {"maxRetries": 2},
+            "plugins": {"collectLogs": False},
+            "component": {"run": dag},
+        }
+        pipeline = self._prepare(self._create({"content": orjson_dumps(content)}))
+        # The op sets none of them
+        op = self._prepare(pipeline.pipeline_runs.get())
+        assert op.status == V1Statuses.COMPILED, op.status_conditions
+        compiled = CompiledOperationSpecification.read(op.content)
+        assert compiled.queue == "agent/q"
+        assert compiled.cache.disable is True
+        assert compiled.termination.max_retries == 2
+        assert compiled.plugins.collect_logs is False
+        assert compiled.run.environment.labels == {"team": "ml"}
+        assert [v.name for v in compiled.run.volumes] == ["data"]
+
+    def test_resumed_dag_ops_keep_its_settings(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        dag = {
+            "kind": V1RunKind.DAG,
+            "operations": [{"name": "op", "component": {"run": job}}],
+        }
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "queue": "agent/q",
+            "component": {"run": dag},
+        }
+        pipeline = self._prepare(self._create({"content": orjson_dumps(content)}))
+        op = self._prepare(pipeline.pipeline_runs.get())
+        # A resume compiles the op's own spec again, which has no queue
+        with patch("haupt.common.auditor.record"):
+            op = operations.resume_run(run=op)
+        assert CompiledOperationSpecification.read(op.content).queue is None
+        op = self._prepare(op)
+        assert op.status == V1Statuses.COMPILED, op.status_conditions
+        assert CompiledOperationSpecification.read(op.content).queue == "agent/q"
+
+    def test_dag_ops_keep_their_own_settings(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        component = {
+            "queue": "agent/gpu",
+            "termination": {"maxRetries": 1},
+            "run": job,
+        }
+        dag = {
+            "kind": V1RunKind.DAG,
+            "operations": [{"name": "op", "component": component}],
+        }
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "queue": "agent/cpu",
+            "termination": {"maxRetries": 5},
+            "component": {"run": dag},
+        }
+        pipeline = self._prepare(self._create({"content": orjson_dumps(content)}))
+        # The DAG only fills what the op's component leaves out
+        op = self._prepare(pipeline.pipeline_runs.get())
+        assert op.status == V1Statuses.COMPILED, op.status_conditions
+        compiled = CompiledOperationSpecification.read(op.content)
+        assert (compiled.queue, compiled.termination.max_retries) == ("agent/gpu", 1)
+
+    def test_nested_dag_ops_take_the_outer_dags_settings(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        inner = {
+            "kind": V1RunKind.DAG,
+            "operations": [{"name": "op", "component": {"run": job}}],
+        }
+        outer = {
+            "kind": V1RunKind.DAG,
+            "environment": {"labels": {"team": "ml"}},
+            "operations": [{"name": "inner", "component": {"run": inner}}],
+        }
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "queue": "agent/q",
+            "component": {"run": outer},
+        }
+        pipeline = self._prepare(self._create({"content": orjson_dumps(content)}))
+        # Each DAG passes them on when its runs compile
+        inner = self._prepare(pipeline.pipeline_runs.get())
+        op = self._prepare(inner.pipeline_runs.get())
+        assert op.status == V1Statuses.COMPILED, op.status_conditions
+        compiled = CompiledOperationSpecification.read(op.content)
+        assert compiled.queue == "agent/q"
+        assert compiled.run.environment.labels == {"team": "ml"}
+
+    def test_matrix_trials_in_a_dag_take_its_settings(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        sweep = {
+            "name": "sweep",
+            "matrix": {
+                "kind": "grid",
+                "params": {"lr": {"kind": "choice", "value": [0.1, 0.2]}},
+            },
+            "component": {"inputs": [{"name": "lr", "type": "float"}], "run": job},
+        }
+        dag = {
+            "kind": V1RunKind.DAG,
+            "environment": {"labels": {"team": "ml"}},
+            "operations": [sweep],
+        }
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "queue": "agent/q",
+            "component": {"run": dag},
+        }
+        pipeline = self._prepare(self._create({"content": orjson_dumps(content)}))
+        # The matrix takes them when it compiles, and its trials copy them
+        sweep = self._prepare(pipeline.pipeline_runs.get())
+        trial = self._prepare(sweep.pipeline_runs.first())
+        assert trial.status == V1Statuses.COMPILED, trial.status_conditions
+        compiled = CompiledOperationSpecification.read(trial.content)
+        assert compiled.queue == "agent/q"
+        assert compiled.run.environment.labels == {"team": "ml"}
+
+    def test_matrix_trials_copy_its_uploads(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "matrix": {
+                "kind": "grid",
+                "params": {"lr": {"kind": "choice", "value": [0.1]}},
+            },
+            "component": {"inputs": [{"name": "lr", "type": "float"}], "run": job},
+        }
+        sweep = self._prepare(
+            self._create(
+                {
+                    "content": orjson_dumps(content),
+                    "meta_info": {META_UPLOAD_ARTIFACTS: "code"},
+                }
+            )
+        )
+        # Its trial copies the upload when it compiles
+        trial = self._prepare(sweep.pipeline_runs.get())
+        assert trial.status == V1Statuses.COMPILED, trial.status_conditions
+        assert trial.meta_info[META_UPLOAD_ARTIFACTS] == "code"
+        assert sweep.uuid.hex in trial.content
+
+    def test_scheduled_runs_copy_its_uploads(self):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "schedule": {"kind": "cron", "cron": "0 * * * *"},
+            "component": {"run": job},
+        }
+        schedule = self._prepare(
+            self._create(
+                {
+                    "content": orjson_dumps(content),
+                    "meta_info": {META_UPLOAD_ARTIFACTS: "code"},
+                }
+            )
+        )
+        # The agent puts its run on schedule before it compiles
+        run = schedule.pipeline_runs.get()
+        Run.objects.filter(id=run.id).update(status=V1Statuses.ON_SCHEDULE)
+        run = self._prepare(run)
+        assert run.status == V1Statuses.COMPILED, run.status_conditions
+        assert run.meta_info[META_UPLOAD_ARTIFACTS] == "code"
+        assert schedule.uuid.hex in run.content
+
     def test_create_dag_with_an_empty_anchor(self):
         # An empty anchor doesn't skip the DAG's operations
         resp = self._post(
@@ -3318,7 +3589,9 @@ class TestProjectRunsCreateViewV1(BaseTest):
             {"content": operations},
             {
                 "content": self._content({"kind": V1RunKind.DAG}),
-                "pipeline": self._manual_pipeline(V1Statuses.RUNNING),
+                "pipeline": self._create_manual_pipeline(
+                    self._anchor().uuid.hex
+                ).uuid.hex,
             },
         ]:
             data["meta_info"] = {META_ANCHOR: anchor.uuid.hex}

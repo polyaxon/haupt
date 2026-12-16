@@ -1,6 +1,7 @@
 from typing import Dict, Optional
 
 from django.db import IntegrityError
+from django.db.models import Q
 from rest_framework import fields, serializers
 from rest_framework.exceptions import ValidationError
 
@@ -19,6 +20,7 @@ from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
 from haupt.db.managers.runs import create_run, get_pipeline_anchor
 from haupt.orchestration import operations
+from polyaxon._constants.metadata import META_ANCHOR
 from polyaxon.exceptions import PolyaxonException
 from polyaxon.schemas import LifeCycle, ManagedBy, V1RunEdgeKind, V1RunPending
 
@@ -384,6 +386,9 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
     pipeline = fields.UUIDField(
         format="hex", write_only=True, allow_null=True, required=False
     )
+    upstream = fields.UUIDField(
+        format="hex", write_only=True, allow_null=True, required=False
+    )
     settings = fields.SerializerMethodField()
 
     class Meta:
@@ -402,6 +407,7 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
             "is_approved",
             "settings",
             "pipeline",
+            "upstream",
         )
         extra_kwargs = {
             "is_approved": {"write_only": True},
@@ -469,6 +475,28 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
             )
         return pipeline
 
+    @staticmethod
+    def _get_upstream(pipeline, upstream_uuid) -> Optional[int]:
+        if not upstream_uuid:
+            return None
+        if not pipeline:
+            raise ValidationError("`upstream` needs a `pipeline`.")
+        # The anchor joins its pipeline only once the pipeline compiles
+        upstream_id = (
+            Models.Run.objects.filter(
+                Q(pipeline_id=pipeline.id) | Q(uuid=pipeline.meta_info[META_ANCHOR]),
+                project_id=pipeline.project_id,
+                uuid=upstream_uuid,
+            )
+            .values_list("id", flat=True)
+            .first()
+        )
+        if not upstream_id:
+            raise ValidationError(
+                "`upstream` must be the anchor of `pipeline` or one of its runs."
+            )
+        return upstream_id
+
     def create(self, validated_data):
         managed_by = validated_data.get("managed_by")
         if managed_by is None:
@@ -501,10 +529,11 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
         pipeline = self._get_pipeline(project, validated_data.get("pipeline"))
         if pipeline and not content:
             raise ValidationError("`pipeline` needs a run specification.")
+        upstream_id = self._get_upstream(pipeline, validated_data.get("upstream"))
 
         if is_managed or content:
             try:
-                return operations.init_and_save_run(
+                run = operations.init_and_save_run(
                     project_id=project_id,
                     user_id=user.id if user else None,
                     owner_name=project.owner.name,
@@ -527,6 +556,11 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
                 )
             except (PydanticValidationError, PolyaxonException, ValueError) as e:
                 raise ValidationError(e)
+            if upstream_id:
+                Models.RunEdge.objects.create(
+                    upstream_id=upstream_id, downstream=run, kind=V1RunEdgeKind.CALL
+                )
+            return run
         else:
             return create_run(
                 project_id=project_id,

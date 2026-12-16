@@ -572,8 +572,8 @@ class SchedulingManager:
             workers.send(SchedulerCeleryTasks.RUNS_PREPARE, kwargs={"run_id": run_id})
 
     @classmethod
-    def _trigger_downstream(cls, queryset: QuerySet, is_skipped: bool = False):
-        for down_run in queryset:
+    def _trigger_downstream(cls, runs: List[Models.Run], is_skipped: bool = False):
+        for down_run in runs:
             op_spec = read_polyaxonfile(down_run.raw_content)
             if is_skipped and op_spec.skip_on_upstream_skip:
                 condition = V1StatusCondition.get_condition(
@@ -992,8 +992,12 @@ class SchedulingManager:
 
     @staticmethod
     def _stop_pipeline_runs(dependent_runs: QuerySet, reason: str):
-        # Set the active ops to stopping
-        active_pipeline_runs = dependent_runs.filter(status__in=LifeCycle.ON_K8S_VALUES)
+        # Set the active ops to stopping; their agent or the CLI stops them
+        managed_active = Q(
+            managed_by__in=[ManagedBy.CLI, ManagedBy.AGENT],
+            status__in=LifeCycle.ON_K8S_VALUES,
+        )
+        active_pipeline_runs = dependent_runs.filter(managed_active)
         if active_pipeline_runs:
             condition = V1StatusCondition.get_condition(
                 type=V1Statuses.STOPPING,
@@ -1012,10 +1016,10 @@ class SchedulingManager:
                 message="Pipeline controller requested to stop the run.",
             )
             bulk_new_run_status(pipeline_pipeline_runs, condition)
-        # Set the non active / non done ops to stopped
-        pipeline_runs = dependent_runs.exclude(
-            status__in=LifeCycle.ON_K8S_VALUES
-            | LifeCycle.DONE_VALUES
+        # Set the other ops that aren't done to stopped: nothing else stops an
+        # unmanaged one, as in runs_stop
+        pipeline_runs = dependent_runs.exclude(managed_active).exclude(
+            status__in=LifeCycle.DONE_VALUES
             | {
                 V1Statuses.STOPPING,
             }
@@ -1360,17 +1364,17 @@ class SchedulingManager:
         if run.has_tuner_runtime:
             cls.runs_iterate(run_id=run.id, run=run)
 
-        # Queue more runs for the pipeline
-        downstream_query = Models.Run.objects.filter(
-            upstream_runs=run_id,
+        # Queue more runs for the pipeline: a call edge doesn't gate its callee
+        downstream_runs = Models.Run.objects.filter(
+            upstream_edges__in=run.downstream_edges.exclude(kind=V1RunEdgeKind.CALL),
             status=V1Statuses.CREATED,
-            pending=None,
-        ).prefetch_related("upstream_runs")
+        )
         cls._trigger_downstream(
-            downstream_query, is_skipped=LifeCycle.skipped(run.status)
+            [r for r in downstream_runs if r.pending is None],
+            is_skipped=LifeCycle.skipped(run.status),
         )
 
-        if run.downstream_runs.filter(status=V1Statuses.CREATED).count() == 0:
+        if not downstream_runs:
             workers.send(
                 SchedulerCeleryTasks.RUNS_CHECK_PIPELINE,
                 kwargs={"run_id": run.pipeline_id},

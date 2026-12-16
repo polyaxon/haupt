@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from functools import reduce
 from operator import or_
+from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
@@ -12,6 +13,7 @@ from django.utils.timezone import now
 from clipped._vendor.croniter import croniter
 from clipped.config.patch_strategy import PatchStrategy
 from clipped.utils.bools import to_bool
+from clipped.utils.json import orjson_loads
 from clipped.utils.lists import to_list
 from haupt.common.db.runs import bulk_create_runs
 from haupt.common.exceptions import AccessNotAuthorized, AccessNotFound
@@ -75,12 +77,14 @@ from polyaxon.schemas import (
     V1Init,
     V1Join,
     V1JoinParam,
+    V1Mount,
     V1Operation,
     V1OptimizationMetric,
     V1Param,
     V1Plugins,
     V1ProjectVersionKind,
     V1RunEdgeKind,
+    V1RunKind,
     V1RunPending,
     V1StatusCondition,
     V1Statuses,
@@ -383,6 +387,17 @@ class SchedulingResolver(resolver.BaseResolver):
 
         return param_value, False
 
+    @staticmethod
+    def _has_edge_value(edge_v: Union[str, Dict], inputs: Dict, outputs: Dict) -> bool:
+        """Whether an `inputs.x`/`outputs.x` edge value names a key the run has."""
+        if not isinstance(edge_v, str):
+            return False
+        section = {
+            ctx_sections.INPUTS: inputs,
+            ctx_sections.OUTPUTS: outputs,
+        }.get(ctx_refs.get_entity_type(edge_v))
+        return ctx_refs.get_entity_value(edge_v) in (section or {})
+
     @classmethod
     def _resolve_params(cls, run: BaseRun) -> Dict:
         # Get params by name
@@ -418,11 +433,16 @@ class SchedulingResolver(resolver.BaseResolver):
                         duration=edge_io.duration,
                         cloning_kind=edge_io.cloning_kind,
                     )
-                    if param_value:
-                        current_param = params.get(edge_k, {})
-                        current_param.pop("ref", None)
-                        current_param["value"] = param_value
-                        params[edge_k] = current_param
+                    # Falsy values and a present `None` resolve; a missing one
+                    # stays a ref, which fails the compile.
+                    if param_value is None and not cls._has_edge_value(
+                        edge_v, inputs=edge_io.inputs, outputs=edge_io.outputs
+                    ):
+                        continue
+                    current_param = params.get(edge_k, {})
+                    current_param.pop("ref", None)
+                    current_param["value"] = param_value
+                    params[edge_k] = current_param
 
         # We get all run edges's values and then we resolve against the inputs/outputs
         edges = run.upstream_edges.exclude(values__isnull=True)
@@ -588,6 +608,44 @@ class SchedulingResolver(resolver.BaseResolver):
                 )
             )
 
+    def resolve_pipeline(self):
+        # A run takes what its pipeline passes down when it compiles, whoever
+        # created it: the pipeline, the API or a function call
+        pipeline = self.run.pipeline
+        if not pipeline:
+            return
+        pipeline_spec = None
+        if pipeline.is_dag:
+            # Read once, for its settings and its code
+            pipeline_spec = self._read_pipeline_spec(pipeline)
+            # Gaps only, on every compile: a resume compiles the run's source again
+            self.compiled_operation = CompiledOperationSpecification.apply_preset(
+                config=self.compiled_operation,
+                preset=self._get_pipeline_override(pipeline_spec),
+            )
+        # A retry or a resume would copy the uploads again
+        if self.run.status not in {V1Statuses.CREATED, V1Statuses.ON_SCHEDULE}:
+            return
+        # The tuner runs Polyaxon's code, not the user's; a run created pending
+        # upload brings its own
+        if (
+            self.run.runtime != V1RunKind.TUNER
+            and self.run.pending != V1RunPending.UPLOAD
+        ):
+            source, source_mounts = self._get_code_source(pipeline, pipeline_spec)
+            if pipeline.is_manual_pipeline and self.compiled_operation.mount:
+                # A function picks its mounts from its pipeline's upload
+                self.compiled_operation = CompiledOperationSpecification.apply_preset(
+                    config=self.compiled_operation,
+                    preset=self._pass_down_mounts(source, source_mounts),
+                )
+            else:
+                meta_info = self._pass_down_uploaded_artifacts(source, source_mounts)
+                self.run.meta_info = meta_info | (self.run.meta_info or {})
+        flag = PIPELINE_KIND_FLAGS.get(self.run.kind)
+        if pipeline.is_dag and flag and not pipeline.meta_info.get(flag):
+            self._flag_pipeline_kinds(pipeline)
+
     def resolve_edges(self):
         self._resolve_edges(run=self.run)
 
@@ -609,7 +667,6 @@ class SchedulingResolver(resolver.BaseResolver):
             }
 
     def _get_meta_artifacts_presets(self) -> List:
-        self._join_manual_pipeline()
         if not self.run.meta_info or META_COPY_ARTIFACTS not in self.run.meta_info:
             return []
 
@@ -617,9 +674,7 @@ class SchedulingResolver(resolver.BaseResolver):
         artifacts = V1ArtifactsType.read(artifacts)
 
         def get_relative_to_run_artifacts(v: str):
-            paths = v.split("/")[1:]
-            paths = ["{{ globals.run_artifacts_path }}"] + paths
-            return "/".join(paths)
+            return ctx_paths.get_run_artifacts_path(v.partition("/")[2])
 
         # Populate all paths
         if artifacts.dirs:
@@ -636,17 +691,6 @@ class SchedulingResolver(resolver.BaseResolver):
     def _get_meta_destination_image(self) -> Optional[str]:
         meta_info = self.run.meta_info or {}
         return meta_info.get(META_DESTINATION_IMAGE)
-
-    def _join_manual_pipeline(self):
-        # A manual pipeline's runs copy its anchor's uploads on their first prepare,
-        # as a DAG's ops do when the DAG creates them, and flag their kind on it
-        pipeline = self.run.pipeline if self.run.status == V1Statuses.CREATED else None
-        if pipeline and pipeline.is_manual_pipeline:
-            meta_info = self._pass_down_uploaded_artifacts(pipeline)
-            self.run.meta_info = meta_info | (self.run.meta_info or {})
-            flag = PIPELINE_KIND_FLAGS.get(self.run.kind)
-            if flag and not pipeline.meta_info.get(flag):
-                self._flag_pipeline_kinds(pipeline)
 
     @staticmethod
     def _flag_pipeline_kinds(pipeline: BaseRun):
@@ -866,24 +910,6 @@ class SchedulingResolver(resolver.BaseResolver):
         # We create ops for each stage
         runs_by_names = {}
         tags_by_names = {}
-        pipeline_override = {"patchStrategy": PatchStrategy.PRE_MERGE}
-        if compiled_operation.cache:
-            pipeline_override["cache"] = compiled_operation.cache.to_dict()
-        run_patch = {}
-        if run_config.environment:
-            run_patch["environment"] = run_config.environment.to_dict()
-        if run_config.connections:
-            run_patch["connections"] = run_config.connections
-        if run_config.volumes:
-            run_patch["volumes"] = run_config.swagger_to_dict(run_config.volumes)
-        if run_patch:
-            pipeline_override["runPatch"] = run_patch
-        if compiled_operation.termination:
-            pipeline_override["termination"] = compiled_operation.termination.to_dict()
-        if compiled_operation.plugins:
-            pipeline_override["plugins"] = compiled_operation.plugins.to_dict()
-        if compiled_operation.queue:
-            pipeline_override["queue"] = compiled_operation.queue
         for stage in topological_sort:
             for op_name in stage:
                 component_state = None
@@ -904,7 +930,6 @@ class SchedulingResolver(resolver.BaseResolver):
                         ]
                 run_config.set_op_component(op_name)
                 op_spec = run_config.get_op_spec_by_name(op_name)
-                meta_info = cls._pass_down_uploaded_artifacts(run=run)
                 runs_by_names[op_name] = operations.init_run(
                     project_id=run.project_id,
                     user_id=run.user_id,
@@ -916,12 +941,10 @@ class SchedulingResolver(resolver.BaseResolver):
                     op_spec=op_spec,
                     controller_id=run.controller_id or run.id,
                     managed_by=run.managed_by,
-                    override=pipeline_override,
                     dag_run=run,
                     dag_spec=compiled_operation,
                     supported_owners={run.project.owner.name},
                     component_state=component_state,
-                    meta_info=meta_info,
                 )
                 cls._set_pipeline_run_pending_logic(
                     current_run=runs_by_names[op_name].instance, parent_run=run
@@ -1103,7 +1126,6 @@ class SchedulingResolver(resolver.BaseResolver):
             content=run.raw_content,
             compiled_operation=compiled_operation,
         )
-        meta_info = cls._pass_down_uploaded_artifacts(run=run)
         schedule_run = operations.init_run(
             project_id=run.project_id,
             user_id=run.user_id,
@@ -1117,7 +1139,6 @@ class SchedulingResolver(resolver.BaseResolver):
             schedule_at=start_at,
             supported_owners={run.project.owner.name},
             component_state=run.component_state,
-            meta_info=meta_info,
         ).instance
         cls._set_pipeline_run_pending_logic(current_run=schedule_run, parent_run=run)
         # Create batch runs to avoid sending any signal yet
@@ -1125,22 +1146,120 @@ class SchedulingResolver(resolver.BaseResolver):
         return True
 
     @staticmethod
-    def _pass_down_uploaded_artifacts(run: BaseRun):
-        run = run.controller if run.controller_id else run
-        # A manual pipeline's uploads are in its anchor's folder
-        run = get_pipeline_anchor(run) or run
+    def _get_pipeline_override(compiled_operation: V1CompiledOperation) -> Dict:
+        # The settings a DAG passes to its runs
+        run_config = compiled_operation.run  # type: V1Dag
+        pipeline_override = {"patchStrategy": PatchStrategy.PRE_MERGE}
+        if compiled_operation.cache:
+            pipeline_override["cache"] = compiled_operation.cache.to_dict()
+        run_patch = {}
+        if run_config.environment:
+            run_patch["environment"] = run_config.environment.to_dict()
+        if run_config.connections:
+            run_patch["connections"] = run_config.connections
+        if run_config.volumes:
+            run_patch["volumes"] = run_config.swagger_to_dict(run_config.volumes)
+        if run_patch:
+            pipeline_override["runPatch"] = run_patch
+        if compiled_operation.termination:
+            pipeline_override["termination"] = compiled_operation.termination.to_dict()
+        if compiled_operation.plugins:
+            pipeline_override["plugins"] = compiled_operation.plugins.to_dict()
+        if compiled_operation.queue:
+            pipeline_override["queue"] = compiled_operation.queue
+        return pipeline_override
+
+    @staticmethod
+    def _read_pipeline_spec(run: BaseRun) -> V1CompiledOperation:
+        # Without its ops' and components' specs: each op of a large DAG reads it
+        content = orjson_loads(run.content)
+        content["run"].pop("operations", None)
+        content["run"].pop("components", None)
+        return CompiledOperationSpecification.read(content)
+
+    @classmethod
+    def _get_code_source(
+        cls, pipeline: BaseRun, pipeline_spec: Optional[V1CompiledOperation] = None
+    ) -> Tuple[BaseRun, List[V1Mount]]:
+        # A pipeline's code is uploaded once: a local call uploads it to its
+        # pipeline, a run calling from its pod uploaded it when it started
+        if pipeline.controller_id:
+            pipeline, pipeline_spec = pipeline.controller, None
+        pipeline_spec = pipeline_spec or cls._read_pipeline_spec(pipeline)
+        mounts = pipeline_spec.get_resolved_mount()
+        anchor = None if mounts else get_pipeline_anchor(pipeline)
+        if not anchor:
+            return pipeline, mounts
+        if not anchor.content:
+            return anchor, []
+        return anchor, cls._read_pipeline_spec(anchor).get_resolved_mount()
+
+    @staticmethod
+    def _pass_down_uploaded_artifacts(run: BaseRun, mounts: List[V1Mount]) -> Dict:
         meta_info = {}
         if META_UPLOAD_ARTIFACTS in run.meta_info:
             meta_info[META_UPLOAD_ARTIFACTS] = run.meta_info[META_UPLOAD_ARTIFACTS]
         # The whole run is copied, so mounts without a destination pass down too
-        has_mounts = run.content and (
-            CompiledOperationSpecification.read(run.content).get_resolved_mount()
-        )
-        if meta_info or has_mounts:
+        if meta_info or mounts:
             meta_info[META_COPY_ARTIFACTS] = V1ArtifactsType(
                 dirs=[run.uuid.hex]
             ).to_dict()
         return meta_info
+
+    def _pass_down_mounts(self, source: BaseRun, source_mounts: List[V1Mount]) -> Dict:
+        # A built run's upload went to its builder, not to its own folder
+        if META_DESTINATION_IMAGE in source.meta_info:
+            raise PolyaxonCompilerError(
+                "`{}` has `mount`, but `{}` runs in an image built from its code, "
+                "whose upload only its builder holds: put `{}`'s code in its "
+                "image.".format(self.run.name, source.name, self.run.name)
+            )
+        # Each mount picks its file or folder from the pipeline's upload;
+        # `polyaxon run -u` uploads the folder it starts in
+        if META_UPLOAD_ARTIFACTS in source.meta_info:
+            upload_to = source.meta_info[META_UPLOAD_ARTIFACTS]
+            source_mounts = source_mounts + [V1Mount(path_from=".", path_to=upload_to)]
+        # A folder's upload skips `.polyaxonignore` matches and symlinks that a
+        # deeper mount can still upload: the deepest upload holding a path wins
+        source_mounts = sorted(
+            source_mounts,
+            key=lambda m: len(PurePosixPath(m.path_from or ".").parts),
+            reverse=True,
+        )
+        paths = []
+        for mount in self.compiled_operation.get_resolved_mount():
+            # As its own upload does, a mount without `from` uploads `.`
+            path_from = mount.path_from or "."
+            run_path = mount.get_upload_path(path_from)
+            if run_path is None:
+                raise PolyaxonCompilerError(
+                    "`{}` mounts `{}` to `{}`, outside its folder.".format(
+                        self.run.name, path_from, mount.path_to
+                    )
+                )
+            upload_path = next(
+                filter(None, (m.get_upload_path(path_from) for m in source_mounts)),
+                None,
+            )
+            if upload_path is None:
+                raise PolyaxonCompilerError(
+                    "`{}` mounts `{}`, which `{}` didn't upload: add it to `{}`'s "
+                    "mount, with the same path.".format(
+                        self.run.name, path_from, source.name, source.name
+                    )
+                )
+            # A destination ending in "/" keeps a file's name, as its own upload would
+            destination = ctx_paths.get_run_artifacts_path(run_path)
+            paths.append(
+                [
+                    str(PurePosixPath(source.uuid.hex, upload_path)),
+                    "{}/".format(destination),
+                ]
+            )
+        # Picking the upload's root, as a bare mount does, copies all of it: first,
+        # so the run's other mounts land over it
+        paths.sort(key=lambda pair: pair[0] != source.uuid.hex)
+        return {"runPatch": {"init": [V1Init.model_construct(paths=paths).to_dict()]}}
 
     @staticmethod
     def _set_pipeline_run_pending_logic(current_run: BaseRun, parent_run: BaseRun):
@@ -1171,7 +1290,6 @@ class SchedulingResolver(resolver.BaseResolver):
         project = run.project
         username = cls._get_username(run)
         date_now = now()
-        meta_info = cls._pass_down_uploaded_artifacts(run=run)
         component_state = None
         for index, op_spec in enumerate(ops):
             # Direct files include each child's params in their component state.
@@ -1201,7 +1319,6 @@ class SchedulingResolver(resolver.BaseResolver):
                 iteration=iteration,
                 supported_owners={run.project.owner.name},
                 component_state=component_state,
-                meta_info=meta_info,
             ).instance
             op_run.uuid = run_uuid.hex
             # Add milliseconds based on position to preserve order

@@ -937,7 +937,8 @@ class TestSharedPolyaxonfileViews(BaseTest):
                     assert child.controller_id == run.id
                     assert child.is_job
                     assert compiled.schedule is None
-                    assert compiled.cache.disable is True
+                    # The DAG's cache fills in when the op compiles
+                    assert compiled.cache is None
                 producer_source = read_polyaxonfile(children["producer"].raw_content)
                 assert producer_source.kind == "component"
                 assert read_polyaxonfile(children["embedded"].raw_content).kind is None

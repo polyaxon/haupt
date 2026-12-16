@@ -683,7 +683,11 @@ class OperationsService(Service):
         if not run.content:
             return []
         mounts = CompiledOperationSpecification.read(run.content).get_resolved_mount()
-        return ["{}/{}".format(run.uuid.hex, m.path_to) for m in mounts if m.path_to]
+        return [
+            "{}/{}".format(run.uuid.hex, m.path_to.lstrip("/"))
+            for m in mounts
+            if m.path_to
+        ]
 
     def _clone_run(
         self,

@@ -611,6 +611,7 @@ class Migration(migrations.Migration):
                             ("tb", "tb"),
                             ("build", "build"),
                             ("manual", "manual"),
+                            ("call", "call"),
                         ],
                         db_index=True,
                         max_length=6,
