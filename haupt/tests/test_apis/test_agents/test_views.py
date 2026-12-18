@@ -270,7 +270,7 @@ class TestAgentStateViewV1(BaseTest):
         run1.live_state = LiveState.DELETION_PROGRESSING
         run1.save()
         run2.live_state = LiveState.DELETION_PROGRESSING
-        run2.status = V1Statuses.COMPILED
+        run2.status = V1Statuses.QUEUED
         run2.save()
 
         run5.live_state = LiveState.DELETION_PROGRESSING
