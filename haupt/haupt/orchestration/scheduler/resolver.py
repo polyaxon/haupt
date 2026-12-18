@@ -6,7 +6,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
 from django.conf import settings
-from django.db import transaction
 from django.db.models import Count, Q, QuerySet
 from django.utils.timezone import now
 
@@ -657,9 +656,6 @@ class SchedulingResolver(resolver.BaseResolver):
                         )
                     )
                 self.run.meta_info = meta_info | (self.run.meta_info or {})
-        flag = PIPELINE_KIND_FLAGS.get(self.run.kind)
-        if pipeline.is_dag and flag and not pipeline.meta_info.get(flag):
-            self._flag_pipeline_kinds(pipeline)
 
     def resolve_edges(self):
         self._resolve_edges(run=self.run)
@@ -706,31 +702,6 @@ class SchedulingResolver(resolver.BaseResolver):
     def _get_meta_destination_image(self) -> Optional[str]:
         meta_info = self.run.meta_info or {}
         return meta_info.get(META_DESTINATION_IMAGE)
-
-    @staticmethod
-    def _flag_pipeline_kinds(pipeline: BaseRun):
-        # The UI lists a pipeline's runs by the kinds it flags, which a DAG sets when it
-        # creates its ops. A manual pipeline reads its runs' kinds under a lock: its
-        # compile may have saved over a run's flag, and runs joining at once must not
-        # drop each other's.
-        with transaction.atomic():
-            meta_info = (
-                Models.Run.objects.select_for_update()
-                .values_list("meta_info", flat=True)
-                .get(id=pipeline.id)
-            )
-            kinds = (
-                Models.Run.objects.filter(pipeline_id=pipeline.id)
-                .order_by()
-                .values_list("kind", flat=True)
-                .distinct()
-            )
-            flags = {PIPELINE_KIND_FLAGS[k] for k in kinds if k in PIPELINE_KIND_FLAGS}
-            if all(meta_info.get(f) for f in flags):
-                return
-            meta_info |= dict.fromkeys(flags, True)
-            Models.Run.objects.filter(id=pipeline.id).update(meta_info=meta_info)
-        pipeline.meta_info = meta_info
 
     def resolve_presets(self):
         for preset in self._get_meta_artifacts_presets():
