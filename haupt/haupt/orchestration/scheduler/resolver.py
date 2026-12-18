@@ -450,23 +450,19 @@ class SchedulingResolver(resolver.BaseResolver):
         queryset_without_cache = cls._get_edge_queryset(
             run.upstream_runs.exclude(cloning_kind=V1CloningKind.CACHE)
         )
-        # Handle cache hits
-        op_to_original = {
-            v["original_id"]: v["id"]
-            for v in run.upstream_runs.filter(cloning_kind=V1CloningKind.CACHE).values(
+        # A cache hit resolves from its original
+        hit_to_original = dict(
+            run.upstream_runs.filter(cloning_kind=V1CloningKind.CACHE).values_list(
                 "id", "original_id"
             )
-        }
-        queryset_cached = cls._get_edge_queryset(
-            Models.Run.objects.filter(id__in=op_to_original.keys())
         )
-        queryset = queryset_without_cache.union(queryset_cached)
-        upstream_runs = {}
-        for r in queryset:
-            if r.id in op_to_original:
-                upstream_runs[op_to_original[r.id]] = r
-            else:
-                upstream_runs[r.id] = r
+        queryset_cached = cls._get_edge_queryset(
+            Models.Run.objects.filter(id__in=hit_to_original.values())
+        )
+        upstream_runs = {r.id: r for r in queryset_without_cache.union(queryset_cached)}
+        for hit_id, original_id in hit_to_original.items():
+            if original_id in upstream_runs:
+                upstream_runs[hit_id] = upstream_runs[original_id]
         populate_context_from_results()
 
         # We get the params from the op
