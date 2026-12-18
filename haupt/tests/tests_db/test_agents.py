@@ -12,6 +12,7 @@ from haupt.db.managers.agents import (
     get_agent_state,
     get_annotated_controllers,
     get_annotated_pipelines,
+    get_deleting_runs,
     get_queued_runs,
     get_runs_by_controller,
     get_runs_by_pipeline,
@@ -322,7 +323,7 @@ class TestAgentState(TestCase):
         run1.status = V1Statuses.RUNNING
         run1.save()
         run2.live_state = LiveState.DELETION_PROGRESSING
-        run2.status = V1Statuses.COMPILED
+        run2.status = V1Statuses.QUEUED
         run2.save()
 
         run5.live_state = LiveState.DELETION_PROGRESSING
@@ -377,6 +378,56 @@ class TestAgentState(TestCase):
         }
         assert state["checks"] == []
         assert state["full"] is False
+
+    @override_settings(MIN_ARTIFACTS_DELETION_TIMEDELTA=-60)
+    def test_owner_and_unstarted_calls_are_collected_together(self):
+        project = ProjectFactory()
+        agent_config = AgentConfig(
+            namespace="foo",
+            artifacts_store=V1Connection(
+                name="moo",
+                kind=V1ConnectionKind.GCS,
+                schema_=V1BucketConnection(bucket="gs//:foo"),
+            ),
+        )
+        owner = RunFactory(
+            project=project,
+            kind=V1RunKind.DAG,
+            runtime=V1RunKind.JOB,
+            status=V1Statuses.SUCCEEDED,
+        )
+        child_kwargs = dict(
+            project=project,
+            kind=V1RunKind.JOB,
+            pipeline=owner,
+            controller=owner,
+        )
+        compiled = RunFactory(status=V1Statuses.COMPILED, **child_kwargs)
+        pending = RunFactory(
+            status=V1Statuses.STOPPED, pending=V1RunPending.APPROVAL, **child_kwargs
+        )
+        Run.all.update(
+            managed_by=ManagedBy.AGENT, live_state=LiveState.DELETION_PROGRESSING
+        )
+
+        def collect():
+            with patch("haupt.common.workers.send"):
+                return get_deleting_runs(
+                    owner_name="default",
+                    agent_id="agent",
+                    agent_config=agent_config,
+                    max_budget=10,
+                )
+
+        with self.settings(MIN_ARTIFACTS_DELETION_TIMEDELTA=60):
+            assert collect() == ([], [], False)
+
+        paths, deleting, _ = collect()
+        assert set(paths) == {owner.uuid.hex, compiled.uuid.hex, pending.uuid.hex}
+        assert [item[2] for item in deleting] == ["cleaner"]
+        compiled.refresh_from_db()
+        assert compiled.status == V1Statuses.STOPPED
+        assert not Run.all.filter(project=project, deleted_at__isnull=True).exists()
 
     def test_get_annotated_controllers(self):
         project = ProjectFactory()
@@ -503,13 +554,13 @@ class TestAgentState(TestCase):
             (pipeline2.id, 19, 0),
         ]
 
-    def test_job_controller_queues_only_ready_children(self):
+    def test_promoted_job_queues_only_ready_children(self):
         project = ProjectFactory()
         owner = RunFactory(
             project=project,
-            kind=V1RunKind.JOB,
+            kind=V1RunKind.DAG,
+            runtime=V1RunKind.JOB,
             status=V1Statuses.RUNNING,
-            meta_info={"concurrency": "unrelated"},
         )
         RunFactory(project=project, kind=V1RunKind.JOB, status=V1Statuses.RUNNING)
         child_kwargs = dict(
@@ -532,10 +583,13 @@ class TestAgentState(TestCase):
         assert ready.status == V1Statuses.QUEUED
         assert pending.status == V1Statuses.COMPILED
 
-    def test_only_a_running_top_level_service_can_control_children(self):
+    def test_service_controls_children_only_after_promotion(self):
         project = ProjectFactory()
         service = RunFactory(
-            project=project, kind=V1RunKind.SERVICE, status=V1Statuses.RUNNING
+            project=project,
+            kind=V1RunKind.SERVICE,
+            runtime=V1RunKind.SERVICE,
+            status=V1Statuses.RUNNING,
         )
         RunFactory(
             project=project,
@@ -545,14 +599,10 @@ class TestAgentState(TestCase):
             status=V1Statuses.COMPILED,
         )
         Run.objects.filter(project=project).update(managed_by=ManagedBy.AGENT)
-        assert list(get_annotated_controllers()) == [(service.id, None, 0)]
-
-        dag = RunFactory(project=project, kind=V1RunKind.DAG)
-        Run.objects.filter(id=service.id).update(pipeline=dag)
         assert not get_annotated_controllers()
-        Run.objects.filter(id=service.id).update(
-            pipeline=None, status=V1Statuses.STOPPING
-        )
+        Run.objects.filter(id=service.id).update(kind=V1RunKind.DAG)
+        assert list(get_annotated_controllers()) == [(service.id, None, 0)]
+        Run.objects.filter(id=service.id).update(status=V1Statuses.STOPPING)
         assert not get_annotated_controllers()
 
     def test_get_annotated_pipelines(self):

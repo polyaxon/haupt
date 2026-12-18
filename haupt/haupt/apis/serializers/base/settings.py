@@ -33,7 +33,7 @@ class FullSettingsMixin:
 
     def get_settings(self, obj):
         tensorboard = None
-        if obj.kind == V1RunKind.JOB:
+        if obj.is_job or (obj.is_executable_dag and obj.runtime == V1RunKind.JOB):
             tensorboard = (
                 obj.downstream_runs.filter(upstream_edges__kind=V1RunEdgeKind.TB)
                 .order_by("created_at")

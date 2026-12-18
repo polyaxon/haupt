@@ -22,7 +22,7 @@ from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
 from haupt.db.managers.artifacts import set_artifacts
 from haupt.db.managers.cache import get_run_state
-from haupt.db.managers.runs import PIPELINE_KIND_FLAGS, get_pipeline_anchor
+from haupt.db.managers.runs import PIPELINE_KIND_FLAGS
 from haupt.db.managers.statuses import new_run_status
 from haupt.db.managers.versions import get_component_version_state
 from haupt.db.query_managers.run import RunsOfflineFilter
@@ -33,6 +33,7 @@ from hypertune.search_managers.random_search.manager import RandomSearchManager
 from polyaxon._auxiliaries import V1PolyaxonSidecarContainer
 from polyaxon._compiler import resolver
 from polyaxon._compiler.lineage import collect_lineage_artifacts_path
+from polyaxon._constants.globals import LOCAL_UPLOAD_ROOT
 from polyaxon._constants.metadata import (
     META_CONCURRENCY,
     META_COPY_ARTIFACTS,
@@ -618,10 +619,17 @@ class SchedulingResolver(resolver.BaseResolver):
         if pipeline.is_dag:
             # Read once, for its settings and its code
             pipeline_spec = self._read_pipeline_spec(pipeline)
+            if pipeline.is_executable_dag:
+                # A calling run's environment, plugins and termination are its
+                # own: only its queue passes down, as a DAG's does
+                override = {"patchStrategy": PatchStrategy.PRE_MERGE}
+                if pipeline_spec.queue:
+                    override["queue"] = pipeline_spec.queue
+            else:
+                override = self._get_pipeline_override(pipeline_spec)
             # Gaps only, on every compile: a resume compiles the run's source again
             self.compiled_operation = CompiledOperationSpecification.apply_preset(
-                config=self.compiled_operation,
-                preset=self._get_pipeline_override(pipeline_spec),
+                config=self.compiled_operation, preset=override
             )
         # A retry or a resume would copy the uploads again
         if self.run.status not in {V1Statuses.CREATED, V1Statuses.ON_SCHEDULE}:
@@ -633,7 +641,7 @@ class SchedulingResolver(resolver.BaseResolver):
             and self.run.pending != V1RunPending.UPLOAD
         ):
             source, source_mounts = self._get_code_source(pipeline, pipeline_spec)
-            if pipeline.is_manual_pipeline and self.compiled_operation.mount:
+            if pipeline.is_executable_dag and self.compiled_operation.mount:
                 # A function picks its mounts from its pipeline's upload
                 self.compiled_operation = CompiledOperationSpecification.apply_preset(
                     config=self.compiled_operation,
@@ -641,6 +649,17 @@ class SchedulingResolver(resolver.BaseResolver):
                 )
             else:
                 meta_info = self._pass_down_uploaded_artifacts(source, source_mounts)
+                paths = self._get_call_upload_paths(source, source_mounts)
+                if paths:
+                    # Its upload only, not the whole folder
+                    meta_info.pop(META_COPY_ARTIFACTS)
+                    init = V1Init.model_construct(paths=paths)
+                    self.compiled_operation = (
+                        CompiledOperationSpecification.apply_preset(
+                            config=self.compiled_operation,
+                            preset={"runPatch": {"init": [init.to_dict()]}},
+                        )
+                    )
                 self.run.meta_info = meta_info | (self.run.meta_info or {})
         flag = PIPELINE_KIND_FLAGS.get(self.run.kind)
         if pipeline.is_dag and flag and not pipeline.meta_info.get(flag):
@@ -742,17 +761,24 @@ class SchedulingResolver(resolver.BaseResolver):
             self.run.meta_info[
                 META_CONCURRENCY
             ] = self.compiled_operation.matrix.concurrency  # fmt: skip
-        elif self.run.is_dag and self.compiled_operation.run.concurrency:
-            # A manual pipeline's running anchor counts as one of its runs
-            self.run.meta_info[META_CONCURRENCY] = (
-                self.compiled_operation.run.concurrency
-                + (1 if self.run.is_manual_pipeline else 0)
-            )
+        elif (
+            # A DAG's own: not a matrix over a DAG, nor a job its first call promoted
+            self.run.is_dag
+            and self.compiled_operation.is_dag_run
+            and self.compiled_operation.run.concurrency
+        ):
+            self.run.meta_info[
+                META_CONCURRENCY
+            ] = self.compiled_operation.run.concurrency  # fmt: skip
 
         # Handle early stopping
         if self.run.is_matrix and self.compiled_operation.matrix.early_stopping:
             self.run.meta_info[META_HAS_EARLY_STOPPING] = True
-        elif self.run.is_dag and self.compiled_operation.run.early_stopping:
+        elif (
+            self.run.is_dag
+            and self.compiled_operation.is_dag_run
+            and self.compiled_operation.run.early_stopping
+        ):
             self.run.meta_info[META_HAS_EARLY_STOPPING] = True
         # handle services path
         if (
@@ -862,9 +888,6 @@ class SchedulingResolver(resolver.BaseResolver):
 
         self.run.content = self.compiled_operation.to_json()
         self.run.save(update_fields=update_fields)
-        if self.run.is_manual_pipeline:
-            # After the save, which writes over flags its runs set meanwhile
-            self._flag_pipeline_kinds(self.run)
         self._resolve_artifacts_lineage_state()
 
     @classmethod
@@ -1181,18 +1204,12 @@ class SchedulingResolver(resolver.BaseResolver):
     def _get_code_source(
         cls, pipeline: BaseRun, pipeline_spec: Optional[V1CompiledOperation] = None
     ) -> Tuple[BaseRun, List[V1Mount]]:
-        # A pipeline's code is uploaded once: a local call uploads it to its
-        # pipeline, a run calling from its pod uploaded it when it started
+        # A pipeline's code is uploaded once, by the run that owns it: a local
+        # call on its first remote call, a run calling from its pod when it started
         if pipeline.controller_id:
             pipeline, pipeline_spec = pipeline.controller, None
         pipeline_spec = pipeline_spec or cls._read_pipeline_spec(pipeline)
-        mounts = pipeline_spec.get_resolved_mount()
-        anchor = None if mounts else get_pipeline_anchor(pipeline)
-        if not anchor:
-            return pipeline, mounts
-        if not anchor.content:
-            return anchor, []
-        return anchor, cls._read_pipeline_spec(anchor).get_resolved_mount()
+        return pipeline, pipeline_spec.get_resolved_mount()
 
     @staticmethod
     def _pass_down_uploaded_artifacts(run: BaseRun, mounts: List[V1Mount]) -> Dict:
@@ -1206,6 +1223,31 @@ class SchedulingResolver(resolver.BaseResolver):
             ).to_dict()
         return meta_info
 
+    @staticmethod
+    def _get_call_upload_paths(source: BaseRun, mounts: List[V1Mount]) -> List:
+        # A calling run's folder also holds its tracking files: its runs copy its
+        # upload, as its mounts placed it. Empty if part of it went to the root,
+        # among them: then they copy the whole folder
+        root = PurePosixPath(source.uuid.hex)
+        if source.is_local_call:
+            # All of its upload, under `source/`, as a bare mount copies it
+            if not mounts:
+                return []
+            artifacts_path = ctx_paths.get_run_artifacts_path()
+            return [[str(root / LOCAL_UPLOAD_ROOT), "{}/".format(artifacts_path)]]
+        if not source.is_executable_dag:
+            return []
+        if META_UPLOAD_ARTIFACTS in source.meta_info:
+            upload_to = source.meta_info[META_UPLOAD_ARTIFACTS]
+            mounts = mounts + [V1Mount(path_from=".", path_to=upload_to)]
+        uploads = [m.get_upload_path(m.path_from or ".") for m in mounts]
+        if any(u is None or not u.parts for u in uploads):
+            return []
+        return [
+            [str(root / u), "{}/".format(ctx_paths.get_run_artifacts_path(u))]
+            for u in uploads
+        ]
+
     def _pass_down_mounts(self, source: BaseRun, source_mounts: List[V1Mount]) -> Dict:
         # A built run's upload went to its builder, not to its own folder
         if META_DESTINATION_IMAGE in source.meta_info:
@@ -1214,6 +1256,10 @@ class SchedulingResolver(resolver.BaseResolver):
                 "whose upload only its builder holds: put `{}`'s code in its "
                 "image.".format(self.run.name, source.name, self.run.name)
             )
+        # A local call uploads under `source/`, away from its tracking files
+        root = PurePosixPath(source.uuid.hex)
+        if source.is_local_call:
+            root = root / LOCAL_UPLOAD_ROOT
         # Each mount picks its file or folder from the pipeline's upload;
         # `polyaxon run -u` uploads the folder it starts in
         if META_UPLOAD_ARTIFACTS in source.meta_info:
@@ -1252,13 +1298,13 @@ class SchedulingResolver(resolver.BaseResolver):
             destination = ctx_paths.get_run_artifacts_path(run_path)
             paths.append(
                 [
-                    str(PurePosixPath(source.uuid.hex, upload_path)),
+                    str(root / upload_path),
                     "{}/".format(destination),
                 ]
             )
         # Picking the upload's root, as a bare mount does, copies all of it: first,
         # so the run's other mounts land over it
-        paths.sort(key=lambda pair: pair[0] != source.uuid.hex)
+        paths.sort(key=lambda pair: pair[0] != str(root))
         return {"runPatch": {"init": [V1Init.model_construct(paths=paths).to_dict()]}}
 
     @staticmethod
@@ -1422,44 +1468,7 @@ class SchedulingResolver(resolver.BaseResolver):
             new_run_status(run=run, condition=condition)
             return False
 
-    def apply_operation_contexts(self):
-        # A manual pipeline has no operations to resolve: its runs come from the API.
-        if self.run.is_manual_pipeline:
-            self._link_anchor()
-            return
-        super().apply_operation_contexts()
-
-    def _link_anchor(self):
-        if self.run.pipeline_id or self.compiled_operation.run.operations:
-            raise PolyaxonCompilerError(
-                "A pipeline with an anchor can't have operations or be in a pipeline."
-            )
-        anchor = get_pipeline_anchor(self.run)
-        if (
-            not anchor
-            or anchor.pending is not None
-            or anchor.has_pipeline
-            or anchor.pipeline_id not in {None, self.run.id}
-            or LifeCycle.is_done(anchor.status, progressing=True)
-        ):
-            raise PolyaxonCompilerError(
-                "The anchor must be a run in this project that isn't pending, "
-                "stopping or done, isn't a pipeline and isn't in another one."
-            )
-        # The runs the anchor creates join it in the pipeline; another pipeline may
-        # have claimed it since it was checked.
-        if not (
-            Models.Run.objects.filter(id=anchor.id)
-            .filter(Q(pipeline__isnull=True) | Q(pipeline_id=self.run.id))
-            .update(
-                pipeline_id=self.run.id, controller_id=self.run.id, updated_at=now()
-            )
-        ):
-            raise PolyaxonCompilerError("The anchor is already in another pipeline.")
-
     def _apply_pipeline_contexts(self):
-        if self.run.is_manual_pipeline:
-            return self.compiled_operation
         if self.compiled_operation.schedule:
             self._create_operation_schedule(
                 run=self.run, compiled_operation=self.compiled_operation
@@ -1478,8 +1487,12 @@ class SchedulingResolver(resolver.BaseResolver):
     def _get_cache_query(
         run, filters: Optional[Dict] = None, excludes: Optional[Dict] = None
     ):
+        kinds = {run.kind}
+        if run.runtime in run.CALL_RUNTIMES:
+            # A job or service is the same workload after its first call made it a DAG
+            kinds = {run.runtime, V1RunKind.DAG}
         queryset = Models.Run.objects.filter(
-            state=run.state, kind=run.kind, runtime=run.runtime
+            state=run.state, kind__in=kinds, runtime=run.runtime
         ).exclude(id=run.id)
         if filters:
             queryset = queryset.filter(**filters)
@@ -1501,17 +1514,13 @@ class SchedulingResolver(resolver.BaseResolver):
                 update_fields=["original_id", "cloning_kind", "updated_at", "pending"]
             )
             return False
-        if compiled_operation.cache and compiled_operation.cache.disable:
+        # A run reuses results only when its spec enables the cache; a DAG's
+        # or a matrix's `cache` passes down to its runs
+        if (
+            not compiled_operation.cache
+            or compiled_operation.cache.disable is not False
+        ):
             return False
-
-        if not compiled_operation.cache or compiled_operation.cache.disable is None:
-            # Cache is disabled by default for independent ops and for the runs a
-            # manual pipeline gets from the API
-            if not run.pipeline_id or run.pipeline.is_manual_pipeline:
-                return False
-            # Cache is disabled by default for schedules
-            if run.is_schedule:
-                return False
         # Cache is disabled by default for cloned ops
         if run.original_id:
             return False

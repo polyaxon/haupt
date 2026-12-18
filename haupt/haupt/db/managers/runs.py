@@ -1,5 +1,4 @@
 from typing import Dict, Iterable, List, Optional, Set, Tuple
-import uuid
 
 from django.conf import settings
 from django.db.models import Count, Q
@@ -9,7 +8,6 @@ from haupt.common.authentication.base import is_normal_user
 from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
 from polyaxon._constants.metadata import (
-    META_ANCHOR,
     META_HAS_DAGS,
     META_HAS_JOBS,
     META_HAS_MATRICES,
@@ -131,19 +129,6 @@ def is_pipeline_done(run: BaseRun) -> bool:
     return not run.pipeline_runs.exclude(status__in=LifeCycle.DONE_VALUES).exists()
 
 
-def get_pipeline_anchor(run: BaseRun) -> Optional[BaseRun]:
-    if not run.is_manual_pipeline:
-        return None
-    # Looked up in the project: it joins the pipeline only once the pipeline compiles
-    try:
-        anchor_uuid = uuid.UUID(str(run.meta_info[META_ANCHOR]))
-    except ValueError:
-        return None
-    return Models.Run.objects.filter(
-        project_id=run.project_id, uuid=anchor_uuid
-    ).first()
-
-
 def get_scheduled_runs(run_id: int, controller: bool = False):
     return get_runs_for(
         run_id=run_id, status=V1Statuses.SCHEDULED, statuses=None, controller=controller
@@ -248,6 +233,7 @@ def get_stopping_pipelines_with_no_runs(queryset):
             kind__in=[V1RunKind.DAG, V1RunKind.MATRIX, V1RunKind.SCHEDULE],
             status=V1Statuses.STOPPING,
         )
+        .exclude(Models.Run.EXECUTABLE_DAG_QUERY)
         .annotate(
             unfinished=Count(
                 "pipeline_runs",

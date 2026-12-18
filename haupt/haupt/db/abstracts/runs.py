@@ -17,7 +17,6 @@ from haupt.db.abstracts.status import StatusModel
 from haupt.db.abstracts.tag import TagModel
 from haupt.db.abstracts.uid import UuidModel
 from haupt.db.defs import Models
-from polyaxon._constants.metadata import META_ANCHOR
 from polyaxon.schemas import (
     ManagedBy,
     V1CloningKind,
@@ -43,6 +42,11 @@ class BaseRun(
     RunResources,
     ContributorsModel,
 ):
+    CALL_RUNTIMES = (V1RunKind.JOB, V1RunKind.SERVICE)
+    WORKLOAD_KINDS = (*CALL_RUNTIMES, V1RunKind.TUNER, V1RunKind.NOTIFIER)
+    EXECUTABLE_DAG_QUERY = models.Q(kind=V1RunKind.DAG, runtime__in=CALL_RUNTIMES)
+    WORKLOAD_QUERY = models.Q(kind__in=WORKLOAD_KINDS) | EXECUTABLE_DAG_QUERY
+
     name = models.CharField(
         max_length=128,
         blank=True,
@@ -168,9 +172,21 @@ class BaseRun(
         return self.is_dag or self.is_matrix or self.is_schedule
 
     @property
-    def is_manual_pipeline(self):
-        # A DAG holding the runs its anchor creates; its status follows the anchor.
-        return self.is_dag and bool((self.meta_info or {}).get(META_ANCHOR))
+    def is_executable_dag(self):
+        return self.is_dag and self.runtime in self.CALL_RUNTIMES
+
+    @property
+    def is_local_call(self):
+        # A local job sends its spec and keeps its runtime after promotion.
+        return (
+            self.managed_by == ManagedBy.USER
+            and self.runtime == V1RunKind.JOB
+            and bool(self.content)
+        )
+
+    @property
+    def has_workload(self):
+        return self.kind in self.WORKLOAD_KINDS or self.is_executable_dag
 
     @property
     def has_tuner_runtime(self):

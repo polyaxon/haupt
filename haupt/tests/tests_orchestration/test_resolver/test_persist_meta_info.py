@@ -39,7 +39,6 @@ class TestPersistMetaInfo(TestCase):
         run.meta_info = {}
         run.is_matrix = kind == V1RunKind.MATRIX
         run.is_dag = kind == V1RunKind.DAG
-        run.is_manual_pipeline = False
         return run
 
     def test_matrix_concurrency_sets_meta(self):
@@ -63,10 +62,31 @@ class TestPersistMetaInfo(TestCase):
         SchedulingResolver._persist_meta_info(self._make_resolver(run, op))
         assert run.meta_info[META_CONCURRENCY] == 3
 
-        # A manual pipeline's running anchor takes a slot of its own
-        run.is_manual_pipeline = True
+    def test_a_matrix_over_a_dag_keeps_its_own_settings(self):
+        # Its trials' DAG limits each trial's runs, not the trials
+        run = self._make_run(kind=V1RunKind.MATRIX)
+        op = V1CompiledOperation.model_construct(
+            matrix=V1Mapping.model_construct(
+                kind="mapping", values=[{"a": 1}], concurrency=None, early_stopping=None
+            ),
+            run=V1Dag.model_construct(
+                kind=V1RunKind.DAG,
+                concurrency=1,
+                early_stopping=[{"kind": "metric_early_stopping"}],
+            ),
+        )
         SchedulingResolver._persist_meta_info(self._make_resolver(run, op))
-        assert run.meta_info[META_CONCURRENCY] == 4
+        assert run.meta_info == {}
+
+    def test_a_calling_jobs_spec_sets_no_dag_meta(self):
+        # Its first call made it a DAG; a retry or a resume compiles its job spec
+        run = self._make_run(kind=V1RunKind.DAG)
+        run.meta_info = {META_CONCURRENCY: 2}
+        op = V1CompiledOperation.model_construct(
+            run=V1Job.model_construct(kind=V1RunKind.JOB),
+        )
+        SchedulingResolver._persist_meta_info(self._make_resolver(run, op))
+        assert run.meta_info == {META_CONCURRENCY: 2}
 
     def test_matrix_without_concurrency_skips_meta(self):
         run = self._make_run(kind=V1RunKind.MATRIX)

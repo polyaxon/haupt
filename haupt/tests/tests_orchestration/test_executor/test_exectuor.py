@@ -63,22 +63,28 @@ class TestExecutorHandlers(TestCase):
     def test_create_run_handler_pipeline_run(self):
         States.workers = None
         data = {"managed_by": ManagedBy.AGENT, "pipeline_id": 1}
-        pipeline = MagicMock(is_manual_pipeline=False)
+        pipeline = MagicMock(is_executable_dag=False)
         event = MagicMock(
             data=data, instance=MagicMock(pipeline_id=1, pipeline=pipeline)
         )
         APIHandler.handle_run_created(None, event=event)
         assert States.workers is None
 
-        # A run the API adds to a manual pipeline is prepared when it's created
-        pipeline.is_manual_pipeline = True
+    def test_create_run_handler_call_child_prepares_on_commit(self):
+        States.workers = None
+        data = {"managed_by": ManagedBy.AGENT, "pipeline_id": 1}
+        pipeline = MagicMock(is_executable_dag=True)
         event = MagicMock(
             data=data,
             instance=MagicMock(
                 pipeline_id=1, pipeline=pipeline, meta_info={}, pending=None
             ),
         )
-        APIHandler.handle_run_created(DummyWorkers, event=event)
+        # Once its caller's edge is saved with it
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            APIHandler.handle_run_created(DummyWorkers, event=event)
+            assert States.workers is None
+        assert len(callbacks) == 1
         assert States.workers["task"] == SchedulerCeleryTasks.RUNS_PREPARE
 
     def test_create_run_handler(self):
@@ -112,9 +118,7 @@ class TestExecutorHandlers(TestCase):
         event = MagicMock(
             data=data,
             instance=MagicMock(
-                meta_info={"is_approved": False},
-                pending=V1RunPending.UPLOAD,
-                pipeline=MagicMock(is_manual_pipeline=False),
+                meta_info={"is_approved": False}, pending=V1RunPending.UPLOAD
             ),
         )
         APIHandler.handle_run_created(DummyWorkers, event=event)

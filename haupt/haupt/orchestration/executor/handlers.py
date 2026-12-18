@@ -1,3 +1,5 @@
+from django.db import transaction
+
 from haupt.background.celeryp.tasks import SchedulerCeleryTasks
 from haupt.common import conf
 from haupt.common.options.registry.core import SCHEDULER_ENABLED
@@ -33,18 +35,21 @@ class APIHandler:
         ) or event.data["managed_by"] == ManagedBy.USER:
             return
 
-        # Run is managed by a pipeline, unless the API added it to a manual one
+        # A caller adds the edge after saving its child. Eager preparation
+        # must see the edge too, and must never run for a rolled-back call.
+        direct = (
+            event.instance
+            and event.instance.pipeline_id
+            and event.instance.pipeline.is_executable_dag
+        )
         if (
             event.instance
+            and not direct
             and (
                 event.instance.pipeline_id is not None
                 or event.data.get("pipeline_id") is not None
             )
             and event.instance.status != V1Statuses.RESUMING
-            and not (
-                event.instance.pipeline_id
-                and event.instance.pipeline.is_manual_pipeline
-            )
         ):
             return
 
@@ -73,12 +78,18 @@ class APIHandler:
                 # Since we are uploading a run, we should automatically resolve the agent if provided
                 eager = True
 
-        workers_backend.send(
-            SchedulerCeleryTasks.RUNS_PREPARE,
-            delay=conf.get(SCHEDULER_ENABLED) and not eager,
-            kwargs={"run_id": event.instance_id},
-            eager_kwargs={"run": event.instance},
-        )
+        def prepare():
+            workers_backend.send(
+                SchedulerCeleryTasks.RUNS_PREPARE,
+                delay=conf.get(SCHEDULER_ENABLED) and not eager,
+                kwargs={"run_id": event.instance_id},
+                eager_kwargs={"run": event.instance},
+            )
+
+        if direct:
+            transaction.on_commit(prepare)
+        else:
+            prepare()
 
     @classmethod
     def handle_run_approved_triggered(cls, workers_backend, event: "Event") -> None:  # noqa: F821

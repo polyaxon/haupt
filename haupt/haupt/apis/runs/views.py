@@ -152,6 +152,16 @@ class RunResumeView(RunCloneView):
             raise ValidationError(
                 "Cannot resume this run, this run is a cache hit and was never executed."
             )
+
+        # Nothing queues a call once the run that owns it is done
+        if (
+            obj.pipeline_id
+            and obj.pipeline.is_executable_dag
+            and LifeCycle.is_done(obj.pipeline.status)
+        ):
+            raise ValidationError(
+                "Cannot resume this run, the run that called it is done."
+            )
         return super().pre_validate(obj)
 
 

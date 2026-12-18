@@ -5,7 +5,6 @@ from django.test import TestCase
 
 from haupt.orchestration.scheduler.resolver import SchedulingResolver
 from polyaxon._constants.metadata import (
-    META_ANCHOR,
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
     META_UPLOAD_ARTIFACTS,
@@ -59,7 +58,8 @@ class TestPassDownUploadedArtifacts(TestCase):
             values["mount"] = mount
         run = MagicMock()
         run.controller_id = None
-        run.is_manual_pipeline = False
+        run.is_executable_dag = False
+        run.is_local_call = False
         run.uuid = uuid.uuid4()
         run.meta_info = meta_info or {}
         run.content = OperationSpecification.compile_operation(
@@ -100,20 +100,6 @@ class TestPassDownUploadedArtifacts(TestCase):
         assert self._pass_down_uploaded_artifacts(child) == {
             META_COPY_ARTIFACTS: {"dirs": [controller.uuid.hex]},
         }
-
-    def test_manual_pipeline_uses_its_anchor(self):
-        # The upload is in the anchor's folder, not the pipeline's
-        anchor = self._make_run(mount=["./src:code"])
-        pipeline = self._make_run()
-        pipeline.is_manual_pipeline = True
-        pipeline.meta_info = {META_ANCHOR: anchor.uuid.hex}
-        with patch(
-            "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
-            return_value=anchor,
-        ):
-            assert self._pass_down_uploaded_artifacts(pipeline) == {
-                META_COPY_ARTIFACTS: {"dirs": [anchor.uuid.hex]},
-            }
 
     def test_tuners_skip_uploads(self):
         matrix = self._make_run(meta_info={META_UPLOAD_ARTIFACTS: "foo"})
@@ -161,11 +147,11 @@ class TestPassDownUploadedArtifacts(TestCase):
 class TestPassDownMounts(TestCase):
     @staticmethod
     def _make_pipeline(mount=None):
-        # A local call's pipeline holds its upload; a pod's pipeline has none
+        # A job its first call made a DAG: its upload is in its own folder
         pipeline = TestPassDownUploadedArtifacts._make_run()
         pipeline.content = _get_dag_content(mount=mount)
         pipeline.is_dag = True
-        pipeline.is_manual_pipeline = True
+        pipeline.is_executable_dag = True
         pipeline.name = "main"
         return pipeline
 
@@ -188,13 +174,13 @@ class TestPassDownMounts(TestCase):
         preset = self._pass_down_mounts(
             pipeline, ["./src:code", "./config.yaml:config", "./notes", ".:all"]
         )
-        holder = pipeline.uuid.hex
+        owner = pipeline.uuid.hex
         assert self._get_paths(preset) == [
-            ["{}/code/src".format(holder), "{}/code/".format(RUN_ARTIFACTS)],
+            ["{}/code/src".format(owner), "{}/code/".format(RUN_ARTIFACTS)],
             # Into a folder, as its own upload would put it
-            ["{}/code/config.yaml".format(holder), "{}/config/".format(RUN_ARTIFACTS)],
-            ["{}/code/notes".format(holder), "{}/".format(RUN_ARTIFACTS)],
-            ["{}/code".format(holder), "{}/all/".format(RUN_ARTIFACTS)],
+            ["{}/code/config.yaml".format(owner), "{}/config/".format(RUN_ARTIFACTS)],
+            ["{}/code/notes".format(owner), "{}/".format(RUN_ARTIFACTS)],
+            ["{}/code".format(owner), "{}/all/".format(RUN_ARTIFACTS)],
         ]
 
     def test_mounts_pick_the_deepest_upload(self):
@@ -224,29 +210,23 @@ class TestPassDownMounts(TestCase):
         # A bare mount lands in the upload's root: picking it copies all of it
         pipeline = self._make_pipeline(mount=[".:code", "./config.yaml"])
         preset = self._pass_down_mounts(pipeline, ["./src:code", "./config.yaml"])
-        holder = pipeline.uuid.hex
+        owner = pipeline.uuid.hex
         assert self._get_paths(preset) == [
-            [holder, "{}/".format(RUN_ARTIFACTS)],
-            ["{}/code/src".format(holder), "{}/code/".format(RUN_ARTIFACTS)],
+            [owner, "{}/".format(RUN_ARTIFACTS)],
+            ["{}/code/src".format(owner), "{}/code/".format(RUN_ARTIFACTS)],
         ]
 
-    def test_mounts_pick_from_the_anchors_upload(self):
-        # A pipeline started in a pod: its anchor's mounts, then `polyaxon run -u`
-        pipeline = self._make_pipeline()
-        anchor = TestPassDownUploadedArtifacts._make_run(
-            meta_info={META_UPLOAD_ARTIFACTS: "uploads"}, mount=["./lib:lib"]
-        )
-        with patch(
-            "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
-            return_value=anchor,
-        ):
-            preset = self._pass_down_mounts(pipeline, ["./src:code", "./lib/x:x"])
+    def test_mounts_pick_from_the_owners_uploads(self):
+        # Its mounts, then the folder `polyaxon run -u` uploaded
+        pipeline = self._make_pipeline(mount=["./lib:lib"])
+        pipeline.meta_info = {META_UPLOAD_ARTIFACTS: "uploads"}
+        preset = self._pass_down_mounts(pipeline, ["./src:code", "./lib/x:x"])
         assert self._get_paths(preset) == [
             [
-                "{}/uploads/src".format(anchor.uuid.hex),
+                "{}/uploads/src".format(pipeline.uuid.hex),
                 "{}/code/".format(RUN_ARTIFACTS),
             ],
-            ["{}/lib/x".format(anchor.uuid.hex), "{}/x/".format(RUN_ARTIFACTS)],
+            ["{}/lib/x".format(pipeline.uuid.hex), "{}/x/".format(RUN_ARTIFACTS)],
         ]
 
     def test_unmounted_runs_copy_the_pipelines_upload(self):
@@ -258,10 +238,8 @@ class TestPassDownMounts(TestCase):
         }
 
     def test_mounts_not_uploaded_fail_to_compile(self):
-        anchor = TestPassDownUploadedArtifacts._make_run()
-        anchor.name = "main"
         for pipeline_mount, mount in [
-            # A local call without `mount`: neither the pipeline nor its anchor
+            # An owner without `mount` uploaded nothing
             (None, "./src:code"),
             ([".:code"], "../src:code"),
             (["./src:code"], "./srcx:code"),
@@ -269,29 +247,18 @@ class TestPassDownMounts(TestCase):
             (["/home/p:code"], "/pod/p/src:code"),
         ]:
             pipeline = self._make_pipeline(mount=pipeline_mount)
-            with patch(
-                "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
-                return_value=anchor,
-            ):
-                with self.assertRaises(PolyaxonCompilerError) as e:
-                    self._pass_down_mounts(pipeline, [mount])
+            with self.assertRaises(PolyaxonCompilerError) as e:
+                self._pass_down_mounts(pipeline, [mount])
             assert "which `main` didn't upload: add it to `main`'s mount" in str(
                 e.exception
             ), mount
 
-    def test_mounts_of_a_built_anchor_fail_to_compile(self):
+    def test_mounts_of_a_built_owner_fail_to_compile(self):
         # Its upload went to its builder: its folder has none
-        anchor = TestPassDownUploadedArtifacts._make_run(
-            meta_info={META_DESTINATION_IMAGE: "registry/main:1"},
-            mount=[".:uploads"],
-        )
-        anchor.name = "main"
-        with patch(
-            "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
-            return_value=anchor,
-        ):
-            with self.assertRaises(PolyaxonCompilerError) as e:
-                self._pass_down_mounts(self._make_pipeline(), [".:code"])
+        pipeline = self._make_pipeline(mount=[".:uploads"])
+        pipeline.meta_info = {META_DESTINATION_IMAGE: "registry/main:1"}
+        with self.assertRaises(PolyaxonCompilerError) as e:
+            self._pass_down_mounts(pipeline, [".:code"])
         assert "`main` runs in an image built from its code" in str(e.exception)
 
     def test_mounts_outside_the_run_fail_to_compile(self):

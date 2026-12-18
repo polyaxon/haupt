@@ -1,5 +1,4 @@
 from django.conf import settings
-from django.db.models import Count, Q
 
 from clipped.utils.tz import get_datetime_from_now, now
 from haupt.background.celeryp.tasks import SchedulerCeleryTasks
@@ -43,35 +42,17 @@ class CronsDeletionManager:
 
     @staticmethod
     def delete_in_progress_runs():
-        # Delete pipelines without managed runs
-        runs = (
-            Models.Run.all.filter(
-                kind__in={V1RunKind.DAG, V1RunKind.MATRIX, V1RunKind.SCHEDULE},
-                live_state=LiveState.DELETION_PROGRESSING,
-            )
-            .annotate(
-                unfinished=Count(
-                    "pipeline_runs",
-                    filter=~Q(
-                        pipeline_runs__status__in=LifeCycle.DONE_VALUES
-                        | LifeCycle.PENDING_VALUES
-                    ),
-                    distinct=True,
-                )
-            )
-            .filter(unfinished=0, deleted_at__isnull=True)
-        )
-        confirm_delete_runs(runs=runs)
+        # Agents confirm executable DAGs along with the other workloads.
+        pipelines = Models.Run.all.filter(
+            kind__in={V1RunKind.DAG, V1RunKind.MATRIX, V1RunKind.SCHEDULE},
+            live_state=LiveState.DELETION_PROGRESSING,
+        ).exclude(Models.Run.EXECUTABLE_DAG_QUERY)
+        confirm_delete_runs(runs=pipelines.filter(deleted_at__isnull=True))
 
         if settings.HAS_ORG_MANAGEMENT:
             # Delete runs that are not assigned to an agent
             runs = Models.Run.all.filter(
-                kind__in={
-                    V1RunKind.JOB,
-                    V1RunKind.SERVICE,
-                    V1RunKind.TUNER,
-                    V1RunKind.NOTIFIER,
-                },
+                Models.Run.WORKLOAD_QUERY,
                 live_state=LiveState.DELETION_PROGRESSING,
                 agent__isnull=True,
                 deleted_at__isnull=True,
@@ -88,19 +69,20 @@ class CronsDeletionManager:
                     kwargs={"run_id": parent_id},
                 )
 
+        # Both foreign keys cascade on delete. Purge children before their parents.
         last_date = get_datetime_from_now(days=1)
         expired_runs = Models.Run.all.filter(
-            live_state=LiveState.DELETION_PROGRESSING, deleted_at__lte=last_date
+            live_state=LiveState.DELETION_PROGRESSING,
+            deleted_at__lte=last_date,
+            pipeline_runs__isnull=True,
+            controller_runs__isnull=True,
         )
         project_ids = set(expired_runs.values_list("project_id", flat=True))
         expired_runs.delete()
         touch_projects(project_ids)
 
         # Stop all pipelines in deletion progress
-        Models.Run.all.filter(
-            kind__in={V1RunKind.DAG, V1RunKind.MATRIX, V1RunKind.SCHEDULE},
-            live_state=LiveState.DELETION_PROGRESSING,
-        ).exclude(status__in=LifeCycle.DONE_VALUES).update(
+        pipelines.exclude(status__in=LifeCycle.DONE_VALUES).update(
             status=V1Statuses.STOPPED, updated_at=now()
         )
 

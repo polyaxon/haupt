@@ -21,7 +21,6 @@ from haupt.apis.serializers.runs import (
     OfflineRunSerializer,
     OperationCreateSerializer,
 )
-from haupt.background.celeryp.tasks import SchedulerCeleryTasks
 from haupt.db.factories.artifacts import ArtifactFactory
 from haupt.db.factories.projects import ProjectFactory
 from haupt.db.factories.runs import RunFactory
@@ -38,10 +37,9 @@ from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon import settings as polyaxon_settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
 from polyaxon._constants.metadata import (
-    META_ANCHOR,
-    META_HAS_DAGS,
+    META_CONCURRENCY,
+    META_COPY_ARTIFACTS,
     META_HAS_JOBS,
-    META_HAS_SERVICES,
     META_UPLOAD_ARTIFACTS,
 )
 from polyaxon._polyaxonfile import (
@@ -3134,13 +3132,6 @@ class TestProjectRunsCreateViewV1(BaseTest):
         values.update(kwargs)
         return RunFactory(**values)
 
-    def _manual_pipeline(self, status, anchor_status=V1Statuses.RUNNING, **kwargs):
-        pipeline = self._anchor(kind=V1RunKind.DAG, status=status, **kwargs)
-        anchor = self._anchor(status=anchor_status, pipeline=pipeline)
-        pipeline.meta_info = {META_ANCHOR: anchor.uuid.hex}
-        pipeline.save()
-        return pipeline.uuid.hex
-
     def _create(self, data):
         resp = self._post(data)
         assert resp.status_code == status.HTTP_201_CREATED, resp.data
@@ -3166,14 +3157,6 @@ class TestProjectRunsCreateViewV1(BaseTest):
         assert run.status == V1Statuses.FAILED
         assert message in run.status_conditions[-1]["message"]
 
-    def _create_manual_pipeline(self, anchor):
-        return self._create(
-            {
-                "content": self._content({"kind": V1RunKind.DAG}),
-                "meta_info": {META_ANCHOR: anchor},
-            }
-        )
-
     def _create_child(self, pipeline, run=None, upstream=None):
         data = {
             "content": self._content(
@@ -3185,164 +3168,271 @@ class TestProjectRunsCreateViewV1(BaseTest):
             data["upstream"] = upstream.uuid.hex
         return self._create(data)
 
-    def test_create_manual_pipeline(self):
-        anchor = self._anchor(meta_info={META_UPLOAD_ARTIFACTS: "code"})
-        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
-        assert pipeline.is_manual_pipeline
+    def _local_owner(self, meta_info=None, **component):
+        # A local call's tracking run: unmanaged, a job with no container
+        component["run"] = {"kind": V1RunKind.JOB}
+        content = {"version": 1.1, "kind": "operation", "component": component}
+        data = {"content": orjson_dumps(content), "is_managed": False}
+        if meta_info:
+            data["meta_info"] = meta_info
+        owner = self._create(data)
+        assert owner.managed_by == ManagedBy.USER
+        Run.objects.filter(id=owner.id).update(status=V1Statuses.RUNNING)
+        owner.refresh_from_db()
+        return owner
 
-        # Runs added through the API join it, even before it compiles
-        child = self._create_child(pipeline)
-        assert child.pipeline_id == child.controller_id == pipeline.id
-
-        # It compiles without operations, creates none, and the anchor joins it
-        pipeline = self._prepare(pipeline)
-        assert pipeline.status == V1Statuses.COMPILED, pipeline.status_conditions
-        anchor.refresh_from_db()
-        assert anchor.pipeline_id == anchor.controller_id == pipeline.id
-        assert pipeline.pipeline_runs.count() == 2
-
-        # Its runs copy the anchor's upload when they compile
-        child = self._prepare(child)
-        assert child.status == V1Statuses.COMPILED, child.status_conditions
-        assert child.meta_info[META_UPLOAD_ARTIFACTS] == "code"
-        assert anchor.uuid.hex in child.content
-
-        # Starting it prepares nothing: the API already prepared its runs
-        with patch("haupt.orchestration.scheduler.manager.workers.send") as send:
-            SchedulingManager._start_pipeline(pipeline)
-        send.assert_not_called()
-        pipeline.refresh_from_db()
-        assert pipeline.status == V1Statuses.RUNNING
-
-    def test_manual_pipeline_flags_the_kinds_of_its_runs(self):
-        anchor = self._anchor()
-        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
-        self._create_child(pipeline, run={"kind": V1RunKind.DAG})
-
-        # Its compile flags the runs it holds: the anchor and a nested DAG
-        pipeline = self._prepare(pipeline)
-        assert pipeline.status == V1Statuses.COMPILED, pipeline.status_conditions
-        assert pipeline.meta_info[META_HAS_JOBS] is True
-        assert pipeline.meta_info[META_HAS_DAGS] is True
-
-        # A run of another kind adds its flag when it compiles
-        service = self._create_child(
-            pipeline,
-            run={
-                "kind": V1RunKind.SERVICE,
-                "container": {"image": "test"},
-                "ports": [8000],
-            },
+    def _call(self, owner):
+        job = self._content({"kind": V1RunKind.JOB, "container": {"image": "test"}})
+        return self._post(
+            {"content": job, "pipeline": owner.uuid.hex, "upstream": owner.uuid.hex}
         )
-        service = self._prepare(service)
-        assert service.status == V1Statuses.COMPILED, service.status_conditions
-        pipeline.refresh_from_db()
-        assert pipeline.meta_info[META_HAS_SERVICES] is True
-        assert pipeline.meta_info[META_HAS_JOBS] is True
-        assert pipeline.meta_info[META_ANCHOR] == anchor.uuid.hex
 
-        # A run of a flagged kind doesn't lock the pipeline again
-        job = self._create_child(pipeline)
-        with patch("haupt.orchestration.scheduler.resolver.transaction") as tx:
-            job = self._prepare(job)
-        assert job.status == V1Statuses.COMPILED, job.status_conditions
-        tx.atomic.assert_not_called()
+    def test_a_local_calls_first_child_promotes_its_run(self):
+        owner = self._local_owner(meta_info={META_CONCURRENCY: 2})
+        assert (owner.kind, owner.runtime) == (V1RunKind.JOB, V1RunKind.JOB)
+        child = self._create_child(owner, upstream=owner)
+        owner.refresh_from_db()
+        # A DAG that still runs as a job: its own tracking, code and status
+        assert (owner.kind, owner.runtime) == (V1RunKind.DAG, V1RunKind.JOB)
+        assert owner.meta_info[META_CONCURRENCY] == 2
+        assert owner.meta_info[META_HAS_JOBS] is True
+        assert child.pipeline_id == child.controller_id == owner.id
+        # Its nested calls join it too
+        grandchild = self._create_child(owner, upstream=child)
+        assert grandchild.pipeline_id == grandchild.controller_id == owner.id
+        edges = RunEdge.objects.filter(kind=V1RunEdgeKind.CALL)
+        assert set(edges.values_list("upstream_id", "downstream_id")) == {
+            (owner.id, child.id),
+            (child.id, grandchild.id),
+        }
 
-    def test_create_manual_pipeline_with_a_tracked_anchor(self):
-        # A local script's tracked run anchors a pipeline, and its remote calls join
-        anchor = self._anchor(managed_by=ManagedBy.USER)
-        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
-        child = self._create_child(pipeline)
-        assert child.pipeline_id == child.controller_id == pipeline.id
-        pipeline = self._prepare(pipeline)
-        assert pipeline.status == V1Statuses.COMPILED, pipeline.status_conditions
-        anchor.refresh_from_db()
-        assert anchor.pipeline_id == pipeline.id
+    def _pipeline_graph(self, owner):
+        query = (
+            f"(pipeline:{owner.uuid.hex} OR "
+            f"(uuid:{owner.uuid.hex},kind:dag,runtime:job|service)), created_at:_any_"
+        )
+        resp = self.client.get(self.url, {"mode": "graph", "query": query})
+        assert resp.status_code == status.HTTP_200_OK
+        return {r["uuid"]: r["graph"]["downstream"] for r in resp.data["results"]}
 
-    def test_manual_pipeline_runs_take_its_settings(self):
-        anchor = self._anchor()
-        pipeline = self._create(
+    def test_call_graph_includes_the_owner_without_listing_it_as_a_child(self):
+        owner = self._local_owner()
+        child = self._create_child(owner, upstream=owner)
+        grandchild = self._create_child(owner, upstream=child)
+
+        members = f"pipeline:{owner.uuid.hex}"
+        resp = self.client.get(self.url, {"query": members})
+        assert resp.status_code == status.HTTP_200_OK
+        assert {r["uuid"] for r in resp.data["results"]} == {
+            child.uuid.hex,
+            grandchild.uuid.hex,
+        }
+
+        assert self._pipeline_graph(owner) == {
+            owner.uuid.hex: [child.uuid.hex],
+            child.uuid.hex: [grandchild.uuid.hex],
+            grandchild.uuid.hex: [],
+        }
+
+    def test_declarative_dag_graph_only_lists_its_children(self):
+        dag = RunFactory(
+            project=self.project, kind=V1RunKind.DAG, runtime=V1RunKind.DAG
+        )
+        child = RunFactory(project=self.project, pipeline=dag)
+        assert self._pipeline_graph(dag) == {child.uuid.hex: []}
+
+    def test_a_local_call_with_a_bad_concurrency_cant_call(self):
+        owner = self._local_owner(meta_info={META_CONCURRENCY: "x"})
+        runs = Run.objects.count()
+        resp = self._call(owner)
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert Run.objects.count() == runs
+        owner.refresh_from_db()
+        assert owner.kind == V1RunKind.JOB
+
+    def test_a_tracked_run_without_a_spec_owns_no_calls(self):
+        # Such as a notebook's `tracking.init()` run
+        tracked = self._create({"is_managed": False})
+        Run.objects.filter(id=tracked.id).update(status=V1Statuses.RUNNING)
+        runs = Run.objects.count()
+        resp = self._call(tracked)
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert Run.objects.count() == runs
+
+    def test_only_agent_managed_services_can_own_calls(self):
+        service = self._content(
+            {"kind": V1RunKind.SERVICE, "container": {"image": "test"}}
+        )
+        local = self._create({"content": service, "is_managed": False})
+        Run.objects.filter(id=local.id).update(status=V1Statuses.RUNNING)
+        assert self._call(local).status_code == status.HTTP_400_BAD_REQUEST
+        local.refresh_from_db()
+        assert local.kind == V1RunKind.SERVICE
+        assert not local.pipeline_runs.exists()
+
+        managed = self._create({"content": service, "is_managed": True})
+        Run.objects.filter(id=managed.id).update(status=V1Statuses.RUNNING)
+        child = self._create_child(managed, upstream=managed)
+        managed.refresh_from_db()
+        assert (managed.kind, managed.runtime) == (V1RunKind.DAG, V1RunKind.SERVICE)
+        assert child.pipeline_id == child.controller_id == managed.id
+        assert self._pipeline_graph(managed) == {
+            managed.uuid.hex: [child.uuid.hex],
+            child.uuid.hex: [],
+        }
+
+    def _mounted_child(self, owner):
+        job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
+        component = {"mount": [".:code"], "run": job}
+        content = {"version": 1.1, "kind": "operation", "component": component}
+        return self._create(
             {
-                "content": orjson_dumps(
-                    {
-                        "queue": "agent/q",
-                        "termination": {"maxRetries": 2},
-                        "run": {"kind": V1RunKind.DAG},
-                    }
-                ),
-                "meta_info": {META_ANCHOR: anchor.uuid.hex},
+                "content": orjson_dumps(content),
+                "pipeline": owner.uuid.hex,
+                "upstream": owner.uuid.hex,
             }
         )
-        # A run takes what it doesn't set
-        child = self._prepare(self._create_child(pipeline))
+
+    def test_a_local_calls_mounted_child_copies_its_source_upload(self):
+        owner = self._local_owner(mount=[".:code"])
+        child = self._prepare(self._mounted_child(owner))
+        assert child.status == V1Statuses.COMPILED, child.status_conditions
+        # Only its code: the owner's tracking files stay out
+        assert "{}/source/code".format(owner.uuid.hex) in child.content
+        assert META_COPY_ARTIFACTS not in (child.meta_info or {})
+
+    def test_a_local_calls_unmounted_child_copies_only_its_upload(self):
+        owner = self._local_owner(mount=[".:code"])
+        child = self._prepare(self._create_child(owner, upstream=owner))
+        assert child.status == V1Statuses.COMPILED, child.status_conditions
+        # All of its upload, at the child's root: not the owner's tracking files
+        assert "{}/source".format(owner.uuid.hex) in child.content
+        assert META_COPY_ARTIFACTS not in (child.meta_info or {})
+
+    def test_a_calling_jobs_mounted_child_copies_its_upload(self):
+        spec = self._local_owner(mount=[".:code"]).content
+        # A job that called from its pod, promoted by its first child
+        owner = self._anchor(kind=V1RunKind.DAG, runtime=V1RunKind.JOB, content=spec)
+        child = self._prepare(self._mounted_child(owner))
+        assert child.status == V1Statuses.COMPILED, child.status_conditions
+        assert "{}/code".format(owner.uuid.hex) in child.content
+        assert "{}/source".format(owner.uuid.hex) not in child.content
+        assert META_COPY_ARTIFACTS not in (child.meta_info or {})
+
+    def _calling_job(self, mount, meta_info=None):
+        # A job that called from its pod: its folder also holds its tracking files
+        spec = self._local_owner(mount=mount).content
+        return self._anchor(
+            kind=V1RunKind.DAG,
+            runtime=V1RunKind.JOB,
+            content=spec,
+            meta_info=meta_info or {},
+        )
+
+    @staticmethod
+    def _copies(run):
+        # What a run's init copies from the store
+        init = CompiledOperationSpecification.read(run.content).run.init
+        return [i.to_dict() for i in init]
+
+    def test_a_calling_jobs_unmounted_child_copies_only_its_upload(self):
+        owner = self._calling_job([".:code"], {META_UPLOAD_ARTIFACTS: "uploads"})
+        child = self._prepare(self._create_child(owner, upstream=owner))
+        assert child.status == V1Statuses.COMPILED, child.status_conditions
+        # Its mount's and `-u`'s folders, at the same paths
+        [copy] = self._copies(child)
+        sources, destinations = zip(*copy["paths"])
+        uid = owner.uuid.hex
+        assert sources == ("{}/code".format(uid), "{}/uploads".format(uid))
+        assert [d.split("/")[-2] for d in destinations] == ["code", "uploads"]
+        assert "artifacts" not in copy
+        assert child.meta_info[META_UPLOAD_ARTIFACTS] == "uploads"
+
+    def test_a_calling_jobs_upload_to_its_root_is_copied_whole(self):
+        # A mount without a destination uploads among its tracking files
+        owner = self._calling_job(["./notes"])
+        child = self._prepare(self._create_child(owner, upstream=owner))
+        assert child.status == V1Statuses.COMPILED, child.status_conditions
+        [copy] = self._copies(child)
+        assert [d[0] for d in copy["artifacts"]["dirs"]] == [owner.uuid.hex]
+
+    def test_a_calls_take_only_its_owners_queue(self):
+        owner = self._local_owner(queue="agent/q", termination={"maxRetries": 2})
+        # A call takes the queue it doesn't set, and nothing else of its owner's
+        child = self._prepare(self._create_child(owner, upstream=owner))
         job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
         content = {
             "version": 1.1,
             "kind": "operation",
             "queue": "agent/other",
-            "termination": {"maxRetries": 1},
             "component": {"run": job},
         }
         own = self._create(
-            {"content": orjson_dumps(content), "pipeline": pipeline.uuid.hex}
+            {
+                "content": orjson_dumps(content),
+                "pipeline": owner.uuid.hex,
+                "upstream": owner.uuid.hex,
+            }
         )
         own = self._prepare(own)
         for run in (child, own):
             assert run.status == V1Statuses.COMPILED, run.status_conditions
         child = CompiledOperationSpecification.read(child.content)
-        assert (child.queue, child.termination.max_retries) == ("agent/q", 2)
+        assert child.queue == "agent/q"
+        assert getattr(child.termination, "max_retries", None) is None
         own = CompiledOperationSpecification.read(own.content)
-        assert (own.queue, own.termination.max_retries) == ("agent/other", 1)
+        assert own.queue == "agent/other"
 
-    def test_nested_calls_link_their_caller(self):
-        anchor = self._anchor()
-        pipeline = self._create_manual_pipeline(anchor.uuid.hex)
-        # The anchor calls before the pipeline compiles, so before it joins
-        child = self._create_child(pipeline, upstream=anchor)
-        grandchild = self._create_child(pipeline, upstream=child)
-        edges = RunEdge.objects.filter(kind=V1RunEdgeKind.CALL)
-        assert set(edges.values_list("upstream_id", "downstream_id")) == {
-            (anchor.id, child.id),
-            (child.id, grandchild.id),
-        }
-
-        # Only the anchor or one of the pipeline's runs, and only with a pipeline
-        outsider = self._anchor()
+    def test_a_call_needs_a_caller_in_its_pipeline(self):
+        owner = self._anchor(runtime=V1RunKind.JOB)
+        outsider = self._anchor(runtime=V1RunKind.JOB)
         runs = Run.objects.count()
         job = self._content({"kind": V1RunKind.JOB, "container": {"image": "test"}})
         for data in [
-            {"pipeline": pipeline.uuid.hex, "upstream": outsider.uuid.hex},
-            {"pipeline": pipeline.uuid.hex, "upstream": uuid.uuid4().hex},
-            {"upstream": anchor.uuid.hex},
+            {"pipeline": owner.uuid.hex, "upstream": outsider.uuid.hex},
+            {"pipeline": owner.uuid.hex, "upstream": uuid.uuid4().hex},
+            {"pipeline": owner.uuid.hex},
+            {"upstream": owner.uuid.hex},
         ]:
             resp = self._post({"content": job, **data})
             assert resp.status_code == status.HTTP_400_BAD_REQUEST, data
         assert Run.objects.count() == runs
-        assert edges.count() == 2
+        owner.refresh_from_db()
+        assert owner.kind == V1RunKind.JOB
 
-    def test_done_callers_leave_their_calls_to_the_pipeline(self):
-        anchor = self._anchor()
-        pipeline = self._prepare(self._create_manual_pipeline(anchor.uuid.hex))
-        # A `.submit()` the anchor never collected, and one by a caller that failed
-        submitted = self._create_child(pipeline, upstream=anchor)
-        middle = self._create_child(pipeline, upstream=anchor)
-        train = self._create_child(pipeline, upstream=middle)
+    def test_a_callers_end_leaves_its_calls_to_their_owner(self):
+        owner = self._anchor(runtime=V1RunKind.JOB)
+        # A `.submit()` the owner never collected, and one by a caller that failed
+        submitted = self._create_child(owner, upstream=owner)
+        middle = self._create_child(owner, upstream=owner)
+        train = self._create_child(owner, upstream=middle)
         Run.objects.filter(id=middle.id).update(status=V1Statuses.FAILED)
-        Run.objects.filter(id=anchor.id).update(status=V1Statuses.SUCCEEDED)
 
-        # Call edges don't schedule: each check goes to the pipeline, which stops
-        # what's left once its anchor is done
-        for caller in [middle, anchor]:
-            with patch("haupt.orchestration.scheduler.manager.workers.send") as send:
-                SchedulingManager.runs_notify_done(run_id=caller.id)
-            assert [(c.args[0], c.kwargs["kwargs"]) for c in send.call_args_list] == [
-                (SchedulerCeleryTasks.RUNS_CHECK_PIPELINE, {"run_id": pipeline.id})
-            ]
+        # Call edges don't schedule, and a caller's end decides nothing
+        with patch("haupt.orchestration.scheduler.manager.workers.send"):
+            SchedulingManager.runs_notify_done(run_id=middle.id)
+        train.refresh_from_db()
+        assert train.status == V1Statuses.CREATED
+
+        # The owner's end stops what its calls left
+        Run.objects.filter(id=owner.id).update(status=V1Statuses.SUCCEEDED)
+        with patch("haupt.orchestration.scheduler.manager.workers.send"):
+            SchedulingManager.runs_notify_done(run_id=owner.id)
         assert set(
             Run.objects.filter(id__in=[submitted.id, train.id]).values_list(
                 "status", flat=True
             )
-        ) == {V1Statuses.CREATED}
+        ) == {V1Statuses.STOPPED}
+
+    def test_its_calls_end_leaves_the_owner_running(self):
+        owner = self._anchor(runtime=V1RunKind.JOB)
+        child = self._create_child(owner, upstream=owner)
+        Run.objects.filter(id=child.id).update(status=V1Statuses.FAILED)
+        # A DAG fails with its only op: the owner's status is its pod's
+        SchedulingManager.runs_check_pipeline(run_id=owner.id)
+        SchedulingManager.runs_check_early_stopping(run_id=owner.id)
+        owner.refresh_from_db()
+        assert owner.status == V1Statuses.RUNNING
 
     def test_dag_ops_take_its_settings(self):
         job = {"kind": V1RunKind.JOB, "container": {"image": "test"}}
@@ -3525,113 +3615,22 @@ class TestProjectRunsCreateViewV1(BaseTest):
         assert run.meta_info[META_UPLOAD_ARTIFACTS] == "code"
         assert schedule.uuid.hex in run.content
 
-    def test_create_dag_with_an_empty_anchor(self):
-        # An empty anchor doesn't skip the DAG's operations
-        resp = self._post(
-            {
-                "content": self._content(
-                    {
-                        "kind": V1RunKind.DAG,
-                        "operations": [
-                            {
-                                "name": "a",
-                                "component": {
-                                    "run": {
-                                        "kind": V1RunKind.JOB,
-                                        "container": {"image": "t"},
-                                    }
-                                },
-                            }
-                        ],
-                    }
-                ),
-                "meta_info": {META_ANCHOR: ""},
-            }
-        )
-        assert resp.status_code == status.HTTP_201_CREATED
-        assert not Run.objects.get(uuid=resp.data["uuid"]).is_manual_pipeline
-
-    def test_manual_pipeline_fails_to_compile_with_a_wrong_anchor(self):
-        anchors = [
-            "not-a-uuid",
+    def test_a_call_needs_a_running_top_level_job(self):
+        # `pipeline` takes a running job or service of this project, in no pipeline
+        owners = [
             uuid.uuid4().hex,
-            self._anchor(status=V1Statuses.SUCCEEDED),
-            self._anchor(status=V1Statuses.STOPPING),
-            self._anchor(project=ProjectFactory()),
-            self._anchor(kind=V1RunKind.DAG),
-            self._anchor(pipeline=self._anchor(kind=V1RunKind.DAG)),
-            self._anchor(pending=V1RunPending.APPROVAL),
-        ]
-        for anchor in anchors:
-            value = anchor if isinstance(anchor, str) else anchor.uuid.hex
-            pipeline = self._prepare(self._create_manual_pipeline(value))
-            self._assert_failed(pipeline, "The anchor must be")
-            if not isinstance(anchor, str):
-                anchor.refresh_from_db()
-                assert anchor.pipeline_id != pipeline.id
-
-        # Nor with operations, or inside another pipeline
-        anchor = self._anchor()
-        operations = self._content(
-            {
-                "kind": V1RunKind.DAG,
-                "operations": [
-                    {
-                        "name": "a",
-                        "component": {
-                            "run": {"kind": V1RunKind.JOB, "container": {"image": "t"}}
-                        },
-                    }
-                ],
-            }
-        )
-        for data in [
-            {"content": operations},
-            {
-                "content": self._content({"kind": V1RunKind.DAG}),
-                "pipeline": self._create_manual_pipeline(
-                    self._anchor().uuid.hex
-                ).uuid.hex,
-            },
-        ]:
-            data["meta_info"] = {META_ANCHOR: anchor.uuid.hex}
-            pipeline = self._prepare(self._create(data))
-            self._assert_failed(pipeline, "can't have operations")
-        anchor.refresh_from_db()
-        assert anchor.pipeline_id is None
-
-        # Another pipeline claimed the anchor after it was checked
-        claimed = self._anchor()
-        stale = Run.objects.get(id=claimed.id)
-        pipeline = self._create_manual_pipeline(claimed.uuid.hex)
-        claimed.pipeline = self._anchor(kind=V1RunKind.DAG)
-        claimed.save()
-        with patch(
-            "haupt.orchestration.scheduler.resolver.get_pipeline_anchor",
-            return_value=stale,
-        ):
-            pipeline = self._prepare(pipeline)
-        self._assert_failed(pipeline, "already in another pipeline")
-        claimed.refresh_from_db()
-        assert claimed.pipeline_id != pipeline.id
-
-    def test_create_run_in_a_manual_pipeline_errors(self):
-        # `pipeline` takes an agent-managed manual pipeline in this project that isn't
-        # stopping or done, nor its anchor
-        pipelines = [
-            uuid.uuid4().hex,
-            self._anchor(kind=V1RunKind.DAG).uuid.hex,
-            self._manual_pipeline(V1Statuses.SUCCEEDED),
-            self._manual_pipeline(V1Statuses.STOPPING),
-            self._manual_pipeline(V1Statuses.RUNNING, V1Statuses.SUCCEEDED),
-            self._manual_pipeline(V1Statuses.RUNNING, V1Statuses.STOPPING),
-            self._manual_pipeline(V1Statuses.RUNNING, managed_by=ManagedBy.USER),
-            self._manual_pipeline(V1Statuses.RUNNING, managed_by=ManagedBy.CLI),
+            self._anchor(project=ProjectFactory(), runtime=V1RunKind.JOB).uuid.hex,
+            self._anchor(kind=V1RunKind.DAG, runtime=V1RunKind.DAG).uuid.hex,
+            self._anchor(runtime=V1RunKind.JOB, status=V1Statuses.SUCCEEDED).uuid.hex,
+            self._anchor(
+                runtime=V1RunKind.JOB, pipeline=self._anchor(kind=V1RunKind.DAG)
+            ).uuid.hex,
+            self._anchor(runtime=V1RunKind.JOB, managed_by=ManagedBy.CLI).uuid.hex,
         ]
         job = self._content({"kind": V1RunKind.JOB, "container": {"image": "test"}})
-        for pipeline in pipelines:
-            resp = self._post({"content": job, "pipeline": pipeline})
-            assert resp.status_code == status.HTTP_400_BAD_REQUEST, pipeline
+        for owner in owners:
+            resp = self._post({"content": job, "pipeline": owner, "upstream": owner})
+            assert resp.status_code == status.HTTP_400_BAD_REQUEST, owner
 
 
 @pytest.mark.projects_resources_mark

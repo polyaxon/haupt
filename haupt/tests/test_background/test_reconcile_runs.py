@@ -10,7 +10,6 @@ from haupt.db.factories.runs import RunFactory
 from haupt.db.managers.artifacts import atomic_set_artifacts
 from haupt.orchestration import operations
 from haupt.orchestration.scheduler.manager import SchedulingManager
-from polyaxon._constants.metadata import META_ANCHOR
 from polyaxon.schemas import (
     ManagedBy,
     V1ArtifactKind,
@@ -109,15 +108,6 @@ class TestReconcileRuns(BaseTest):
         self._age(dag)
         with self.assertLogs("polyaxon.scheduler", level="WARNING"):
             assert self._reconcile() == []
-
-    def test_prepare_manual_pipeline_with_its_anchor(self):
-        # Its anchor is a child from the start, not an interrupted preparation
-        dag = self._run(kind=V1RunKind.DAG)
-        anchor = self._run(pipeline=dag, status=V1Statuses.RUNNING)
-        dag.meta_info = {META_ANCHOR: anchor.uuid.hex}
-        dag.save()
-        self._age(dag)
-        assert self._reconcile() == [(PREPARE, dag.id)]
 
     def test_prepare_independent_child_once_pipeline_is_quiet(self):
         dag = self._run(kind=V1RunKind.DAG, status=V1Statuses.RUNNING)

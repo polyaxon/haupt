@@ -84,13 +84,8 @@ def get_stopping_runs(
         values_list = ["project__name", "uuid", "runtime"]
     stopping_runs = (
         Models.Run.restorable.filter(
+            Models.Run.WORKLOAD_QUERY,
             **agent_filters,
-            kind__in=[
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            ],
             pending__isnull=True,
             managed_by=managed_by,
         )
@@ -122,32 +117,24 @@ def get_deleting_runs(
     agent_filters = agent_filters or {}
     values = []
 
-    # Clean and delete
-    deleting_runs = (
-        Models.Run.all.filter(
-            **agent_filters,
-            kind__in=[
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            ],
-            live_state=LiveState.DELETION_PROGRESSING,
-            status__in=LifeCycle.DONE_VALUES,
-            pending__isnull=True,
-            deleted_at__isnull=True,
-            updated_at__lte=now().replace(second=0, microsecond=0)
-            - timedelta(seconds=dj_settings.MIN_ARTIFACTS_DELETION_TIMEDELTA),
-        )
-        .prefetch_related("project")
-        .values_list("uuid", "id", "pipeline_id", "controller_id")[:MAX_DELETE_ITEMS]
+    # Unstarted runs have no pod to stop. A run stopped while pending can
+    # already have uploaded files.
+    cleanable_statuses = LifeCycle.DONE_VALUES | LifeCycle.SAFE_STOP_VALUES
+    runs = Models.Run.all.filter(
+        Models.Run.WORKLOAD_QUERY,
+        **agent_filters,
+        live_state=LiveState.DELETION_PROGRESSING,
+        status__in=cleanable_statuses,
+        deleted_at__isnull=True,
+        updated_at__lte=now().replace(second=0, microsecond=0)
+        - timedelta(seconds=dj_settings.MIN_ARTIFACTS_DELETION_TIMEDELTA),
     )
+    deleting_runs = runs.values_list("uuid", "id", "pipeline_id", "controller_id")[
+        :MAX_DELETE_ITEMS
+    ]
     if deleting_runs:
         run_ids = [v[1] for v in deleting_runs]
-        confirm_delete_runs(
-            runs=Models.Run.all.filter(id__in=run_ids),
-            run_ids=run_ids,
-        )
+        confirm_delete_runs(runs=runs, run_ids=run_ids)
         parent_ids = collect_pipeline_controller_ids(
             (v[2], v[3]) for v in deleting_runs
         )
@@ -183,16 +170,11 @@ def get_deleting_runs(
         values_list = ["project__name", "uuid", "runtime", "name", "id"]
     deleting_runs = (
         Models.Run.all.filter(
+            Models.Run.WORKLOAD_QUERY,
             **agent_filters,
-            kind__in={
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            },
             live_state=LiveState.DELETION_PROGRESSING,
         )
-        .exclude(status__in=LifeCycle.DONE_VALUES)
+        .exclude(status__in=cleanable_statuses)
         .prefetch_related("project")
         .values_list(*values_list)[:max_budget]
     )
@@ -229,13 +211,8 @@ def get_checks_runs(
         values_list = ["project__name", "uuid", "runtime", "id"]
     checks_runs = (
         Models.Run.objects.filter(
+            Models.Run.WORKLOAD_QUERY,
             **agent_filters,
-            kind__in=[
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            ],
             checked_at__lte=end,
             managed_by=managed_by,
             status__in=LifeCycle.ON_K8S_VALUES,
@@ -359,13 +336,19 @@ def get_annotated_controllers(
     agent_filters: Optional[Dict] = None,
 ) -> List[Tuple[int, int, int]]:
     agent_filters = agent_filters or {}
+    owners = Q(managed_by=managed_by)
+    if managed_by == ManagedBy.AGENT:
+        # A local call owns agent-managed children without a pod of its own.
+        owners |= Q(
+            managed_by=ManagedBy.USER, kind=V1RunKind.DAG, runtime=V1RunKind.JOB
+        )
     controllers = (
         Models.Run.objects.filter(
+            owners,
             **agent_filters,
             kind__in=[V1RunKind.DAG, V1RunKind.MATRIX],
             status=V1Statuses.RUNNING,
             pending__isnull=True,
-            managed_by=managed_by,
             controller_id__isnull=True,
             controller_runs__status=V1Statuses.COMPILED,
         )
@@ -470,12 +453,7 @@ def get_queued_runs(
 
     queryset = (
         Models.Run.objects.filter(
-            kind__in=[
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            ],
+            Models.Run.WORKLOAD_QUERY,
             status=V1Statuses.QUEUED,
             pending__isnull=True,
             managed_by=managed_by,

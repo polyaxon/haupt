@@ -79,6 +79,7 @@ class OperationsService(Service):
     DEFAULT_KINDS = V1RunKind.to_set() | V1MatrixKind.to_set() | V1ScheduleKind.to_set()
 
     __all__ = (
+        "supports_kind",
         "init_run",
         "init_and_save_run",
         "resolve_build",
@@ -197,9 +198,14 @@ class OperationsService(Service):
 
     @classmethod
     def supports_kind(
-        cls, kind: str, runtime: str, supported_kinds: Set[str], is_managed: bool
+        cls,
+        kind: str,
+        runtime: Optional[str],
+        supported_kinds: Optional[Set[str]],
+        is_managed: bool,
     ) -> bool:
-        supported_kinds = supported_kinds or cls.DEFAULT_KINDS
+        if supported_kinds is None:
+            supported_kinds = cls.DEFAULT_KINDS
         error_message = (
             "You cannot create this operation. This can happen if "
             "the current project has runtime restrictions, "

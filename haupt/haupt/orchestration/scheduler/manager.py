@@ -25,7 +25,6 @@ from haupt.db.managers.live_state import (
 from haupt.db.managers.runs import (
     base_approve_run,
     get_failed_stopped_and_all_runs,
-    get_pipeline_anchor,
     get_stopping_pipelines_with_no_runs,
     is_pipeline_done,
 )
@@ -465,7 +464,9 @@ class SchedulingManager:
     def _get_upstream_runs(
         run: Models.Run, pipeline_run_id: Optional[int] = None
     ) -> QuerySet:
-        upstream = run.upstream_runs
+        # A caller may still be waiting for this run when its inputs are ready.
+        dependencies = run.upstream_edges.exclude(kind=V1RunEdgeKind.CALL)
+        upstream = Models.Run.objects.filter(id__in=dependencies.values("upstream_id"))
         if pipeline_run_id:
             upstream = upstream.filter(pipeline_id=pipeline_run_id)
         return upstream
@@ -642,10 +643,7 @@ class SchedulingManager:
     def _start_pipeline(cls, run: Models.Run):
         dag = flows.get_run_dag(run)
         max_budget = 100
-        # A manual pipeline's runs are prepared when the API creates them
-        independent_ops = (
-            [] if run.is_manual_pipeline else dags.get_independent_ops(dag)
-        )
+        independent_ops = dags.get_independent_ops(dag)
         run_max_budget = cls._get_max_budget(run)
         if len(independent_ops) > 1 and run_max_budget > 0:
             max_budget = run_max_budget
@@ -915,7 +913,7 @@ class SchedulingManager:
             )
             return
 
-        if run.is_matrix or run.is_dag:
+        if run.has_pipeline and not run.has_workload:
             return cls._start_pipeline(run)
 
         condition = V1StatusCondition.get_condition(
@@ -970,7 +968,10 @@ class SchedulingManager:
         # Queue the independent or schedule runs immediately
         start_immediately = bool(not run.pipeline_id or run.schedule_at)
         if not start_immediately and run.pipeline_id:
-            start_immediately = LifeCycle.is_done(run.pipeline.status)
+            start_immediately = (
+                LifeCycle.is_done(run.pipeline.status)
+                and not run.pipeline.is_executable_dag
+            )
 
         if start_immediately:
             cls.runs_start_immediately(run_id=run_id, run=run)
@@ -1041,12 +1042,20 @@ class SchedulingManager:
         reason: str = "PipelineStopping",
         message: Optional[str] = None,
     ):
+        # An eager event can carry the job as it was before its first call.
+        if run and run.pipeline_id is None and run.has_workload:
+            run.refresh_from_db(fields=["kind", "runtime", "status"])
         run = cls.get_run(run_id=run_id, run=run)
         if not run:
             return
 
         if run.is_managed:
-            if run.is_matrix or run.is_dag or run.is_schedule:
+            if run.is_executable_dag:
+                # The agent will confirm when the owner's pod stops.
+                if LifeCycle.is_stopping(run.status):
+                    cls._stop_pipeline_runs(run.pipeline_runs.all(), reason=reason)
+                return
+            if run.has_pipeline:
                 dependent_runs = Models.Run.objects.filter(
                     Q(pipeline_id=run.id) | Q(controller_id=run.id)
                 )
@@ -1078,7 +1087,7 @@ class SchedulingManager:
             return
 
         if run.is_managed:
-            if run.is_matrix or run.is_dag or run.is_schedule:
+            if run.has_pipeline and not run.has_workload:
                 dependent_runs = Models.Run.objects.filter(
                     Q(pipeline_id=run.id) | Q(controller_id=run.id)
                 )
@@ -1334,11 +1343,15 @@ class SchedulingManager:
 
     @classmethod
     def runs_notify_done(cls, run_id: int, run: Optional[Models.Run] = None):
+        if run and run.pipeline_id is None and run.has_workload:
+            run.refresh_from_db(fields=["kind", "runtime", "status"])
         run = cls.get_run(
             run_id=run_id,
             run=run,
             only=[
                 "id",
+                "kind",
+                "runtime",
                 "schedule_at",
                 "pipeline_id",
                 "controller_id",
@@ -1349,6 +1362,13 @@ class SchedulingManager:
         )
         if not run:
             return
+
+        if run.is_executable_dag:
+            # Bulk stop can send RUN_DONE while the pod is stopping. A late
+            # completion can also arrive after the owner has resumed.
+            if not LifeCycle.is_done(run.status):
+                return
+            cls._stop_pipeline_runs(run.pipeline_runs.all(), reason="PipelineOwnerDone")
 
         cls._notify_cache(run)
         cls._notify_build(run)
@@ -1400,7 +1420,7 @@ class SchedulingManager:
     @classmethod
     def runs_check_early_stopping(cls, run_id: int, run: Optional[Models.Run] = None):
         run = cls.get_run(run_id=run_id, run=run, defer=STATUS_UPDATE_COLUMNS_DEFER)
-        if not run:
+        if not run or run.is_executable_dag:
             return
 
         if cls._should_early_stop(run):
@@ -1417,7 +1437,7 @@ class SchedulingManager:
     @classmethod
     def runs_check_pipeline(cls, run_id: int, run: Optional[Models.Run] = None):
         run = cls.get_run(run_id=run_id, run=run, defer=STATUS_UPDATE_COLUMNS_DEFER)
-        if not run:
+        if not run or run.is_executable_dag:
             return
 
         def _early_stop():
@@ -1434,23 +1454,7 @@ class SchedulingManager:
             )
 
         reason = "SchedulerCheckPipeline"
-        anchor = get_pipeline_anchor(run)
-        if anchor and anchor.pipeline_id != run.id:
-            # The anchor joins when the pipeline compiles, and its completion checks the
-            # pipeline again; until then nothing is decided
-            return
-        pipeline_done = is_pipeline_done(run)
-        if anchor and LifeCycle.is_done(anchor.status) and not pipeline_done:
-            # Nothing waits on these runs once the anchor is done; idle ones stop
-            # right away, so the pipeline may be done now.
-            cls._stop_pipeline_runs(
-                Models.Run.objects.filter(
-                    Q(pipeline_id=run.id) | Q(controller_id=run.id)
-                ),
-                reason="PipelineAnchorDone",
-            )
-            pipeline_done = is_pipeline_done(run)
-        if pipeline_done:
+        if is_pipeline_done(run):
             if LifeCycle.stopped(run.status):
                 return
             elif cls._should_iterate(run):
@@ -1469,15 +1473,6 @@ class SchedulingManager:
                     status="True",
                     reason=reason,
                     message="Pipeline has stopped.",
-                )
-            elif anchor:
-                condition = V1StatusCondition.get_condition(
-                    type=anchor.status,
-                    status="True",
-                    reason=reason,
-                    message="Pipeline follows its anchor `{}`.".format(
-                        anchor.name or anchor.uuid.hex
-                    ),
                 )
             else:
                 runs_count = get_failed_stopped_and_all_runs(run.id)
@@ -1515,7 +1510,7 @@ class SchedulingManager:
         run = cls.get_run(
             run_id=run_id, run=run, use_all=True, defer=STATUS_UPDATE_COLUMNS_DEFER
         )
-        if not run:
+        if not run or run.is_executable_dag:
             return
 
         if not Models.Run.all.filter(
@@ -1575,7 +1570,7 @@ class SchedulingManager:
     @staticmethod
     def _has_interrupted_children(run: Models.Run) -> bool:
         # Interrupted while creating its children, preparing again duplicates them
-        if run.has_pipeline and run.has_children and not run.is_manual_pipeline:
+        if run.has_pipeline and run.has_children and not run.has_workload:
             _logger.warning(
                 "Run `%s` is `%s` and already has children, it was not prepared again.",
                 run.id,
@@ -1597,7 +1592,7 @@ class SchedulingManager:
         claimed = cls._claim_runs("before prepare", queryset, last_date, limit)
         children = Models.Run.objects.filter(pipeline_id=OuterRef("id"))
         for run in claimed.annotate(has_children=Exists(children)).only(
-            "id", "kind", "status", "meta_info"
+            "id", "kind", "runtime", "status"
         ):
             if cls._has_interrupted_children(run):
                 continue
@@ -1681,6 +1676,10 @@ class SchedulingManager:
                 | Q(schedule_at__isnull=False)
                 | Q(pipeline__status__in=LifeCycle.DONE_VALUES)
             )
+            .exclude(
+                pipeline__kind=V1RunKind.DAG,
+                pipeline__runtime__in=Models.Run.CALL_RUNTIMES,
+            )
             # Starting an iterative matrix creates a tuner
             .exclude(kind=V1RunKind.MATRIX, runtime__in=V1MatrixKind.iteration_values())
         )
@@ -1700,6 +1699,7 @@ class SchedulingManager:
                 status=V1Statuses.RUNNING,
                 kind__in=[V1RunKind.DAG, V1RunKind.MATRIX],
             )
+            .exclude(Models.Run.EXECUTABLE_DAG_QUERY)
             # Closing an iterative matrix creates a tuner
             .exclude(kind=V1RunKind.MATRIX, runtime__in=V1MatrixKind.iteration_values())
             .filter(

@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.test import TestCase
 
 from haupt.db.factories.projects import ProjectFactory
@@ -6,13 +8,14 @@ from haupt.db.managers.live_state import (
     archive_project,
     archive_run,
     confirm_delete_run,
+    confirm_delete_runs,
     delete_in_progress_project,
     delete_in_progress_run,
     restore_project,
     restore_run,
 )
 from haupt.db.models.runs import Run
-from polyaxon.schemas import LiveState, ManagedBy, V1Statuses
+from polyaxon.schemas import LiveState, ManagedBy, V1RunKind, V1Statuses
 
 
 class TestArchiveRestoreDelete(TestCase):
@@ -96,6 +99,44 @@ class TestArchiveRestoreDelete(TestCase):
         last_run = Run.all.last()
         assert last_run.archived_at is None
         assert last_run.deleted_at is None
+
+    def test_deleting_a_matrix_stops_unstarted_trials_immediately(self):
+        matrix = RunFactory(project=self.project, kind=V1RunKind.MATRIX)
+        trial = dict(project=self.project, kind=V1RunKind.JOB, pipeline=matrix)
+        created = RunFactory(status=V1Statuses.CREATED, **trial)
+        compiled = RunFactory(status=V1Statuses.COMPILED, **trial)
+        queued = RunFactory(status=V1Statuses.QUEUED, **trial)
+
+        delete_in_progress_run(matrix)
+
+        created.refresh_from_db()
+        compiled.refresh_from_db()
+        queued.refresh_from_db()
+        assert created.status == compiled.status == V1Statuses.STOPPED
+        assert queued.status == V1Statuses.STOPPING
+        assert not Run.all.filter(pipeline=matrix, deleted_at__isnull=False).exists()
+
+    def test_confirm_delete_runs_only_confirms_the_selected_batch(self):
+        self.run.delete_in_progress(set_deleted_at=False)
+        cutoff = self.run.updated_at + timedelta(minutes=1)
+        runs = Run.all.filter(
+            project=self.project,
+            live_state=LiveState.DELETION_PROGRESSING,
+            deleted_at__isnull=True,
+            updated_at__lte=cutoff,
+        )
+        run_ids = list(runs.values_list("id", flat=True))
+        # The selected run is touched and another enters deletion before confirmation.
+        Run.all.filter(id=self.run.id).update(updated_at=cutoff + timedelta(seconds=1))
+        other = RunFactory(project=self.project)
+        other.delete_in_progress(set_deleted_at=False)
+
+        confirm_delete_runs(runs=runs, run_ids=run_ids)
+
+        self.run.refresh_from_db()
+        other.refresh_from_db()
+        assert self.run.deleted_at is not None
+        assert other.deleted_at is None
 
     def test_archive_trigger_stopping(self):
         assert self.project.live_state == LiveState.LIVE

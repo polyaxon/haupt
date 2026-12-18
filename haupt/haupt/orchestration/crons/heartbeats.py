@@ -63,14 +63,9 @@ class CronsHeartbeatManager:
 
         # Finish all runs
         runs = Models.Run.objects.filter(
+            Models.Run.WORKLOAD_QUERY,
             status=V1Statuses.STOPPING,
             updated_at__lte=last_date,
-            kind__in=[
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            ],
         )
         bulk_new_run_status(runs, condition)
 
@@ -106,14 +101,9 @@ class CronsHeartbeatManager:
             message="Run is being stopped by heartbeat process after being in a warning state for too long.",
         )
         runs = Models.Run.objects.filter(
+            Models.Run.WORKLOAD_QUERY,
             status__in=LifeCycle.ALL_WARNING_VALUES,
             updated_at__lte=last_date,
-            kind__in=[
-                V1RunKind.JOB,
-                V1RunKind.SERVICE,
-                V1RunKind.TUNER,
-                V1RunKind.NOTIFIER,
-            ],
         )
         bulk_new_run_status(runs, condition)
 

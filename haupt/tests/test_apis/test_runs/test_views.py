@@ -229,6 +229,13 @@ class TestRunDetailViewV1(BaseTestRunApi):
         new_object = self.model_class.objects.get(id=self.object.id)
         assert new_object.outputs == {"foo_new": "bar_new", "foo": "bar", "loss": 0.001}
 
+    def test_patch_meta_info_of_an_archived_run(self):
+        self.object.archive()
+        resp = self.client.patch(self.url, data={"meta_info": {"foo": "bar"}})
+        assert resp.status_code == status.HTTP_200_OK
+        new_object = self.model_class.all.get(id=self.object.id)
+        assert new_object.meta_info["foo"] == "bar"
+
     def test_delete_from_created_schedule_archives_and_schedules_stop(self):
         assert self.model_class.objects.count() == 1
         with patch("haupt.common.workers.send") as workers_send:
@@ -577,6 +584,29 @@ class TestResumeRunViewV1(BaseRerunRunApi):
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
         assert workers_send.call_count == 0
         assert self.queryset.count() == 1
+
+    def test_resume_a_call_of_a_done_run(self):
+        # Nothing queues a call once the run that owns it is done
+        owner = RunFactory(
+            user=self.user,
+            project=self.project,
+            kind=V1RunKind.DAG,
+            runtime=V1RunKind.JOB,
+            status=V1Statuses.SUCCEEDED,
+        )
+        Run.objects.filter(id=self.object.id).update(pipeline=owner, controller=owner)
+        with patch("haupt.common.workers.send") as workers_send:
+            resp = self.client.post(self.url + "resume/", {})
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert workers_send.call_count == 0
+        self.object.refresh_from_db()
+        assert self.object.status == V1Statuses.STOPPED
+
+        # A DAG's op still resumes after its DAG is done
+        Run.objects.filter(id=owner.id).update(runtime=V1RunKind.DAG)
+        with patch("haupt.common.workers.send"):
+            resp = self.client.post(self.url + "resume/", {})
+        assert resp.status_code == status.HTTP_201_CREATED
 
 
 @pytest.mark.run_mark

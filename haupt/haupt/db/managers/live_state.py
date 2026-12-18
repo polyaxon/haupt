@@ -1,7 +1,7 @@
 from typing import List
 
 from django.conf import settings
-from django.db.models import Q, QuerySet
+from django.db.models import Case, F, Q, QuerySet, Value, When
 from django.utils.timezone import now
 
 from haupt.db.abstracts.runs import BaseRun
@@ -30,12 +30,27 @@ def delete_in_progress_project(project: Models.Project):
     return True
 
 
+def _mark_children_for_deletion(run_ids: List[int]):
+    # Leave deleted_at unset so each agent can collect its own runs.
+    children = Models.Run.all.filter(
+        Q(pipeline_id__in=run_ids) | Q(controller_id__in=run_ids),
+        deleted_at__isnull=True,
+    )
+    children.exclude(live_state=LiveState.DELETION_PROGRESSING).update(
+        live_state=LiveState.DELETION_PROGRESSING,
+        status=Case(
+            When(status__in=LifeCycle.DONE_VALUES, then=F("status")),
+            When(status__in=LifeCycle.SAFE_STOP_VALUES, then=Value(V1Statuses.STOPPED)),
+            default=Value(V1Statuses.STOPPING),
+        ),
+        updated_at=now(),
+    )
+
+
 def delete_in_progress_run(run: BaseRun):
     if not run.delete_in_progress(set_deleted_at=False):
         return False
-    Models.Run.all.filter(Q(pipeline=run) | Q(controller=run)).exclude(
-        live_state=LiveState.DELETION_PROGRESSING
-    ).update(live_state=LiveState.DELETION_PROGRESSING)
+    _mark_children_for_deletion([run.id])
     # Delete right away
     if settings.HAS_ORG_MANAGEMENT:
         confirm_delete_runs(
@@ -72,27 +87,21 @@ def archive_run(run: BaseRun):
 def confirm_delete_run(run: BaseRun):
     if not run.confirm_delete():
         return False
-    queryset = Models.Run.all.filter(
-        Q(pipeline_id=run.id) | Q(controller_id=run.id)
-    ).exclude(live_state=LiveState.DELETION_PROGRESSING, deleted_at__isnull=False)
-    run_queryset_stopping(queryset=queryset)
-    queryset.update(live_state=LiveState.DELETION_PROGRESSING, deleted_at=now())
+    _mark_children_for_deletion([run.id])
     return True
 
 
 def confirm_delete_runs(runs: QuerySet, run_ids: List[int] = None):
-    run_ids = run_ids or list(runs.values_list("id", flat=True))
+    if run_ids is None:
+        run_ids = list(runs.values_list("id", flat=True))
     if not run_ids:
         return
-    runs.update(live_state=LiveState.DELETION_PROGRESSING, deleted_at=now())
-    Models.Run.all.filter(id__in=run_ids).exclude(
-        status__in=LifeCycle.DONE_VALUES
-    ).update(status=V1Statuses.STOPPED, updated_at=now())
-    queryset = Models.Run.all.filter(
-        Q(pipeline_id__in=run_ids) | Q(controller_id__in=run_ids)
-    ).exclude(live_state=LiveState.DELETION_PROGRESSING, deleted_at__isnull=False)
-    run_queryset_stopping(queryset=queryset)
-    queryset.update(live_state=LiveState.DELETION_PROGRESSING, deleted_at=now())
+    batch = Models.Run.all.filter(id__in=run_ids)
+    batch.update(live_state=LiveState.DELETION_PROGRESSING, deleted_at=now())
+    batch.exclude(status__in=LifeCycle.DONE_VALUES).update(
+        status=V1Statuses.STOPPED, updated_at=now()
+    )
+    _mark_children_for_deletion(run_ids)
 
 
 def restore_project(project: Models.Project):

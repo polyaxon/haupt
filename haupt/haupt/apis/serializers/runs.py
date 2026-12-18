@@ -1,7 +1,7 @@
 from typing import Dict, Optional
 
-from django.db import IntegrityError
-from django.db.models import Q
+from django.conf import settings as dj_settings
+from django.db import IntegrityError, transaction
 from rest_framework import fields, serializers
 from rest_framework.exceptions import ValidationError
 
@@ -18,11 +18,17 @@ from haupt.apis.serializers.base.settings import FullSettingsMixin, SettingsMixi
 from haupt.apis.serializers.base.tags import TagsMixin
 from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
-from haupt.db.managers.runs import create_run, get_pipeline_anchor
+from haupt.db.managers.runs import create_run
 from haupt.orchestration import operations
-from polyaxon._constants.metadata import META_ANCHOR
+from polyaxon._constants.metadata import META_CONCURRENCY, META_HAS_JOBS
 from polyaxon.exceptions import PolyaxonException
-from polyaxon.schemas import LifeCycle, ManagedBy, V1RunEdgeKind, V1RunPending
+from polyaxon.schemas import (
+    LifeCycle,
+    ManagedBy,
+    V1RunEdgeKind,
+    V1RunKind,
+    V1RunPending,
+)
 
 
 class BaseRunEdgeSerializer(serializers.ModelSerializer):
@@ -270,6 +276,8 @@ class RunDetailSerializer(
         extra_kwargs = {
             "content": {"read_only": True},
             "raw_content": {"read_only": True},
+            "kind": {"read_only": True},
+            "runtime": {"read_only": True},
         }
 
     def validate(self, attrs):
@@ -307,7 +315,25 @@ class RunDetailSerializer(
         validated_data["outputs"] = outputs
         return validated_data
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        if "meta_info" in validated_data:
+            instance.refresh_from_db(
+                fields=["kind", "runtime", "meta_info"],
+                from_queryset=Models.Run.all.select_for_update(),
+            )
+            meta = instance.meta_info or {}
+            incoming = validated_data["meta_info"] or {}
+            if instance.is_executable_dag:
+                if META_CONCURRENCY in incoming:
+                    incoming[META_CONCURRENCY] = fields.IntegerField(
+                        min_value=1
+                    ).run_validation(incoming[META_CONCURRENCY])
+                elif META_CONCURRENCY in meta:
+                    incoming[META_CONCURRENCY] = meta[META_CONCURRENCY]
+                if META_HAS_JOBS in meta:
+                    incoming[META_HAS_JOBS] = meta[META_HAS_JOBS]
+            validated_data["meta_info"] = incoming
         validated_data = self.validated_tags(
             validated_data=validated_data, tags=instance.tags
         )
@@ -321,7 +347,12 @@ class RunDetailSerializer(
             validated_data=validated_data, meta_info=instance.meta_info
         )
 
-        return super().update(instance=instance, validated_data=validated_data)
+        # A tracking write can race with the first call changing the run's kind.
+        validated_data.pop("merge", None)
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save(update_fields=[*validated_data, "updated_at"])
+        return instance
 
 
 class OfflineRunSerializer(
@@ -442,132 +473,147 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
     def validate(self, attrs):
         attrs = super().validate(attrs)
         attrs = self.check_if_entity_is_managed(attrs=attrs, entity_name="Run")
+        # Older clients sent is_approved=False for uploads.
+        if attrs.pop("is_approved", None) is False and attrs.get("pending") is None:
+            attrs["pending"] = V1RunPending.UPLOAD
+        if attrs.get("pipeline"):
+            if not attrs.get("content"):
+                raise ValidationError("`pipeline` needs a run specification.")
+            if not attrs.get("upstream"):
+                raise ValidationError("`pipeline` needs an `upstream`.")
+        elif attrs.get("upstream"):
+            raise ValidationError("`upstream` needs a `pipeline`.")
         return attrs
 
     @staticmethod
-    def _get_pipeline(project, pipeline_uuid) -> Optional[Models.Run]:
+    def _get_pipeline_id(project, pipeline_uuid) -> Optional[int]:
         if not pipeline_uuid:
             return None
-        pipeline = (
+        pipeline_id = (
             Models.Run.objects.filter(project=project, uuid=pipeline_uuid)
-            .only(
-                "id",
-                "uuid",
-                "project_id",
-                "kind",
-                "status",
-                "managed_by",
-                "meta_info",
-                "controller_id",
-            )
-            .first()
-        )
-        anchor = get_pipeline_anchor(pipeline) if pipeline else None
-        if (
-            not anchor
-            or pipeline.managed_by != ManagedBy.AGENT
-            or LifeCycle.is_done(pipeline.status, progressing=True)
-            or LifeCycle.is_done(anchor.status, progressing=True)
-        ):
-            raise ValidationError(
-                "`pipeline` must be an agent-managed manual pipeline in this project "
-                "that isn't stopping or done, nor its anchor."
-            )
-        return pipeline
-
-    @staticmethod
-    def _get_upstream(pipeline, upstream_uuid) -> Optional[int]:
-        if not upstream_uuid:
-            return None
-        if not pipeline:
-            raise ValidationError("`upstream` needs a `pipeline`.")
-        # The anchor joins its pipeline only once the pipeline compiles
-        upstream_id = (
-            Models.Run.objects.filter(
-                Q(pipeline_id=pipeline.id) | Q(uuid=pipeline.meta_info[META_ANCHOR]),
-                project_id=pipeline.project_id,
-                uuid=upstream_uuid,
-            )
             .values_list("id", flat=True)
             .first()
         )
-        if not upstream_id:
-            raise ValidationError(
-                "`upstream` must be the anchor of `pipeline` or one of its runs."
+        if pipeline_id is None:
+            raise ValidationError("`pipeline` must be a run in this project.")
+        return pipeline_id
+
+    @staticmethod
+    def _promote_owner(owner):
+        if not (owner.is_job or owner.is_service):
+            raise ValidationError("A function cannot join a declarative pipeline.")
+        meta = owner.meta_info or {}
+        if META_CONCURRENCY in meta:
+            # Controller polling reads the owner's concurrency once it becomes a DAG.
+            meta[META_CONCURRENCY] = fields.IntegerField(min_value=1).run_validation(
+                meta[META_CONCURRENCY]
             )
-        return upstream_id
+        meta[META_HAS_JOBS] = True
+        owner.meta_info = meta
+        owner.kind = V1RunKind.DAG
+        owner.save(update_fields=["kind", "meta_info", "updated_at"])
+
+    @classmethod
+    @transaction.atomic
+    def _save_call(cls, spec, upstream):
+        child = spec.instance
+        if (
+            child.managed_by != ManagedBy.AGENT
+            or not child.is_job
+            or child.runtime != V1RunKind.JOB
+        ):
+            raise ValidationError("A function call must be an agent-managed job.")
+
+        # Serialize first submissions with stop and completion on the same row.
+        owner = (
+            Models.Run.objects.select_for_update()
+            .filter(
+                id=child.pipeline_id,
+                project_id=child.project_id,
+                pipeline_id=None,
+                controller_id=None,
+                pending=None,
+                status__in=LifeCycle.ON_K8S_VALUES,
+            )
+            .first()
+        )
+        if not owner:
+            raise ValidationError("The calling run must be active and top-level.")
+        if owner.is_local_call:
+            # EE places it on an agent when it's created: without one, no
+            # agent would admit its children
+            if dj_settings.HAS_ORG_MANAGEMENT and not owner.agent_id:
+                raise ValidationError("No accessible queue for the local call.")
+        elif (
+            owner.managed_by != ManagedBy.AGENT
+            or owner.runtime not in owner.CALL_RUNTIMES
+        ):
+            raise ValidationError(
+                "Only a local job with a spec or an agent-managed job or service "
+                "can own function calls."
+            )
+
+        caller_id = owner.id
+        if upstream != owner.uuid:
+            caller_id = (
+                owner.pipeline_runs.filter(uuid=upstream, project_id=child.project_id)
+                .values_list("id", flat=True)
+                .first()
+            )
+            if not caller_id:
+                raise ValidationError("The caller must belong to this pipeline.")
+        if not owner.is_executable_dag:
+            cls._promote_owner(owner)
+        child.pipeline = child.controller = owner
+        child.save()
+        if spec.related_instance:
+            operations.save_build_relation(spec)
+        Models.RunEdge.objects.create(
+            upstream_id=caller_id, downstream=child, kind=V1RunEdgeKind.CALL
+        )
+        return child
 
     def create(self, validated_data):
-        managed_by = validated_data.get("managed_by")
-        if managed_by is None:
-            managed_by = ManagedBy.AGENT
-        content = validated_data.get("content")
-        meta_info = validated_data.get("meta_info") or {}
-
-        if managed_by is None:
-            raise ValidationError("Run is not validated correctly")
-
-        is_managed = ManagedBy.is_managed(managed_by)
-        if is_managed and not content:
-            raise ValidationError(
-                "Managed runs require a content with valid specification"
-            )
-
         project = validated_data["project"]
-        project_id = project.id
         user = validated_data.get("user")
-        name = validated_data.get("name")
-        description = validated_data.get("description")
-        tags = validated_data.get("tags")
-        pending = validated_data.get("pending")
-        # Check the deprecated `is_approved` flag
-        if pending is None:
-            is_approved = validated_data.get("is_approved")
-            if is_approved is False:
-                pending = V1RunPending.UPLOAD
+        content = validated_data.get("content")
+        kwargs = dict(
+            project_id=project.id,
+            user_id=user.id if user else None,
+            name=validated_data.get("name"),
+            description=validated_data.get("description"),
+            tags=validated_data.get("tags"),
+            meta_info=validated_data.get("meta_info") or {},
+            managed_by=validated_data["managed_by"],
+        )
+        if not content:
+            return create_run(**kwargs)
 
-        pipeline = self._get_pipeline(project, validated_data.get("pipeline"))
-        if pipeline and not content:
-            raise ValidationError("`pipeline` needs a run specification.")
-        upstream_id = self._get_upstream(pipeline, validated_data.get("upstream"))
-
-        if is_managed or content:
-            try:
-                run = operations.init_and_save_run(
-                    project_id=project_id,
-                    user_id=user.id if user else None,
-                    owner_name=project.owner.name,
-                    project_name=project.name,
-                    project_uuid=project.uuid.hex,
-                    username=user.username if user else None,
-                    op_spec=content,
-                    name=name,
-                    description=description,
-                    tags=tags,
-                    meta_info=meta_info,
-                    managed_by=managed_by,
-                    pending=pending,
-                    pipeline_id=pipeline.id if pipeline else None,
-                    controller_id=(
-                        pipeline.controller_id or pipeline.id if pipeline else None
-                    ),
-                    supported_kinds=validated_data.get("supported_kinds"),
-                    supported_owners=validated_data.get("supported_owners"),
-                )
-            except (PydanticValidationError, PolyaxonException, ValueError) as e:
-                raise ValidationError(e)
-            if upstream_id:
-                Models.RunEdge.objects.create(
-                    upstream_id=upstream_id, downstream=run, kind=V1RunEdgeKind.CALL
-                )
-            return run
-        else:
-            return create_run(
-                project_id=project_id,
-                user_id=user.id if user else None,
-                name=name,
-                description=description,
-                tags=tags,
-                meta_info=meta_info,
-                managed_by=managed_by,
+        pipeline_id = self._get_pipeline_id(project, validated_data.get("pipeline"))
+        supported_kinds = validated_data.get("supported_kinds")
+        kwargs.update(
+            owner_name=project.owner.name,
+            project_name=project.name,
+            project_uuid=project.uuid.hex,
+            username=user.username if user else None,
+            op_spec=content,
+            pending=validated_data.get("pending"),
+            pipeline_id=pipeline_id,
+            controller_id=pipeline_id,
+            supported_kinds=supported_kinds,
+            supported_owners=validated_data.get("supported_owners"),
+        )
+        try:
+            if pipeline_id is None:
+                return operations.init_and_save_run(**kwargs)
+            # Promoting the owner bypasses normal DAG creation.
+            operations.supports_kind(
+                kind=V1RunKind.DAG.value,
+                runtime=None,
+                supported_kinds=supported_kinds,
+                is_managed=True,
             )
+            spec = operations.init_run(**kwargs)
+        except (PydanticValidationError, PolyaxonException, ValueError) as e:
+            raise ValidationError(e)
+        return self._save_call(spec, validated_data["upstream"])

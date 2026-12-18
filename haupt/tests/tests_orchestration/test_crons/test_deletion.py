@@ -75,7 +75,7 @@ class TestDeletionCrons(PolyaxonBaseTest):
 
     def test_delete_in_progress_runs(self):
         group1 = RunFactory(project=self.project, kind=V1RunKind.DAG)
-        RunFactory(project=self.project, pipeline=group1, kind=V1RunKind.JOB)
+        job = RunFactory(project=self.project, pipeline=group1, kind=V1RunKind.JOB)
 
         assert Run.all.count() == 2
         assert Run.all.filter(deleted_at__isnull=True).count() == 2
@@ -114,17 +114,58 @@ class TestDeletionCrons(PolyaxonBaseTest):
         CronsDeletionManager.delete_in_progress_runs()
 
         assert Run.all.count() == 5
-        assert (
-            Run.all.filter(deleted_at__isnull=True).count() == 2
-        )  # First run is pending
+        assert set(Run.all.filter(deleted_at__isnull=True)) == {job, run}
+        run.refresh_from_db()
+        assert run.live_state == LiveState.DELETION_PROGRESSING
+        assert run.status == V1Statuses.STOPPING
 
-        run.status = V1Statuses.FAILED
-        run.save()
+    def test_confirming_a_dag_leaves_its_job_for_the_agent(self):
+        dag = RunFactory(project=self.project, kind=V1RunKind.DAG)
+        job = RunFactory(
+            project=self.project,
+            pipeline=dag,
+            kind=V1RunKind.JOB,
+            status=V1Statuses.SUCCEEDED,
+        )
+        dag.delete_in_progress(set_deleted_at=False)
 
         CronsDeletionManager.delete_in_progress_runs()
 
-        assert Run.all.count() == 5
-        assert Run.all.filter(deleted_at__isnull=True).count() == 0
+        dag.refresh_from_db()
+        job.refresh_from_db()
+        assert dag.deleted_at is not None
+        assert job.live_state == LiveState.DELETION_PROGRESSING
+        assert job.status == V1Statuses.SUCCEEDED
+        assert job.deleted_at is None
+
+    def test_expired_parents_wait_for_an_uncollected_job(self):
+        expired = dict(
+            project=self.project,
+            live_state=LiveState.DELETION_PROGRESSING,
+            deleted_at=now() - timedelta(days=2),
+        )
+        dag = RunFactory(kind=V1RunKind.DAG, **expired)
+        matrix = RunFactory(kind=V1RunKind.MATRIX, **expired)
+        job = RunFactory(
+            project=self.project,
+            kind=V1RunKind.JOB,
+            pipeline=matrix,
+            controller=dag,
+            status=V1Statuses.SUCCEEDED,
+            live_state=LiveState.DELETION_PROGRESSING,
+        )
+
+        CronsDeletionManager.delete_in_progress_runs()
+
+        assert Run.all.filter(id__in=[dag.id, matrix.id, job.id]).count() == 3
+
+        Run.all.filter(id=job.id).update(deleted_at=expired["deleted_at"])
+        CronsDeletionManager.delete_in_progress_runs()
+        assert not Run.all.filter(id=job.id).exists()
+        assert Run.all.filter(id__in=[dag.id, matrix.id]).count() == 2
+
+        CronsDeletionManager.delete_in_progress_runs()
+        assert not Run.all.filter(id__in=[dag.id, matrix.id]).exists()
 
     def test_delete_in_progress_runs_touches_projects(self):
         run = RunFactory(
