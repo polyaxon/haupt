@@ -825,7 +825,9 @@ class SchedulingManager:
         extra_message: Optional[str] = None,
     ):
         run = cls.get_run(
-            run_id=run_id, run=run, prefetch=cls.DEFAULT_PREFETCH + ["controller"]
+            run_id=run_id,
+            run=run,
+            prefetch=cls.DEFAULT_PREFETCH + ["pipeline__controller"],
         )
         if not run:
             return

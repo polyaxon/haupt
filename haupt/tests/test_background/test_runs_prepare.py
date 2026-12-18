@@ -160,3 +160,21 @@ class TestRunsPrepare(BaseTest):
         experiment.refresh_from_db()
         assert experiment.status == V1Statuses.CREATED
         assert mock_resolve.call_count == 0
+
+    @mock.patch("haupt.common.workers.send")
+    @mock.patch("haupt.orchestration.scheduler.manager.SchedulingManager._resolve")
+    def test_prepare_loads_the_pipeline_with_the_run(self, mock_resolve, _):
+        mock_resolve.return_value = (None, MagicMock(cache=None))
+        kwargs = dict(project=self.project, user=self.user)
+        controller = RunFactory(**kwargs)
+        pipeline = RunFactory(controller=controller, **kwargs)
+        run = RunFactory(pipeline=pipeline, controller=controller, **kwargs)
+
+        SchedulingManager.runs_prepare(run_id=run.id)
+
+        loaded = mock_resolve.call_args[1]["run"]
+        # The resolver reads the pipeline, and a nested one's controller for
+        # its uploads, without queries of their own
+        with self.assertNumQueries(0):
+            assert loaded.pipeline.pk == pipeline.pk
+            assert loaded.pipeline.controller.pk == controller.pk
