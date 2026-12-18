@@ -438,19 +438,6 @@ def get_queued_runs(
     if max_budget <= 0:
         return [], True
 
-    num_to_run = get_num_to_start(
-        concurrency=dj_settings.MAX_CONCURRENCY,
-        consumed=consumed,
-        max_budget=max_budget,
-    )
-    if num_to_run < 1:
-        return [], True
-
-    full = False
-    if num_to_run > max_budget:
-        full = True
-        num_to_run = max_budget
-
     queryset = (
         Models.Run.objects.filter(
             Models.Run.WORKLOAD_QUERY,
@@ -459,7 +446,7 @@ def get_queued_runs(
             managed_by=managed_by,
         )
         .order_by("created_at")
-        .prefetch_related("project")[:num_to_run]
+        .prefetch_related("project")[:max_budget]
     )
 
     # Set scheduled
@@ -482,7 +469,7 @@ def get_queued_runs(
         for run in queryset
     ]
 
-    return data, full
+    return data, False
 
 
 def get_agent_state() -> Dict:

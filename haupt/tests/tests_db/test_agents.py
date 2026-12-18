@@ -53,6 +53,24 @@ class TestAgentState(TestCase):
         run.refresh_from_db()
         assert run.content == content
 
+    @override_settings(MAX_CONCURRENCY=3)
+    def test_queued_runs_fill_the_free_slots(self):
+        kwargs = dict(
+            project=ProjectFactory(),
+            kind=V1RunKind.JOB,
+            managed_by=ManagedBy.AGENT,
+            raw_content="content",
+        )
+        RunFactory(status=V1Statuses.RUNNING, **kwargs)
+        for _ in range(3):
+            RunFactory(status=V1Statuses.QUEUED, **kwargs)
+
+        queued_runs, full = get_queued_runs()
+
+        assert len(queued_runs) == 2
+        assert full is False
+        assert Run.objects.filter(status=V1Statuses.SCHEDULED).count() == 2
+
     @override_settings(MIN_ARTIFACTS_DELETION_TIMEDELTA=-60)
     def test_get_agent_state(self):
         project = ProjectFactory()
