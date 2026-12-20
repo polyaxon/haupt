@@ -1009,16 +1009,6 @@ class SchedulingManager:
                 message="Pipeline controller requested to stop the run.",
             )
             bulk_new_run_status(active_pipeline_runs, condition)
-        # Set any dependent pipeline with no pipeline
-        pipeline_pipeline_runs = get_stopping_pipelines_with_no_runs(dependent_runs)
-        if pipeline_pipeline_runs:
-            condition = V1StatusCondition.get_condition(
-                type=V1Statuses.STOPPED,
-                status="True",
-                reason=reason,
-                message="Pipeline controller requested to stop the run.",
-            )
-            bulk_new_run_status(pipeline_pipeline_runs, condition)
         # Set the other ops that aren't done to stopped: nothing else stops an
         # unmanaged one, as in runs_stop
         pipeline_runs = dependent_runs.exclude(managed_active).exclude(
@@ -1035,6 +1025,17 @@ class SchedulingManager:
                 message="Pipeline controller requested to stop the run.",
             )
             bulk_new_run_status(pipeline_runs, condition)
+        # Then any dependent pipeline left with no active run: its queued or
+        # compiled runs were just stopped
+        pipeline_pipeline_runs = get_stopping_pipelines_with_no_runs(dependent_runs)
+        if pipeline_pipeline_runs:
+            condition = V1StatusCondition.get_condition(
+                type=V1Statuses.STOPPED,
+                status="True",
+                reason=reason,
+                message="Pipeline controller requested to stop the run.",
+            )
+            bulk_new_run_status(pipeline_pipeline_runs, condition)
 
     @classmethod
     def runs_stop(
@@ -1053,9 +1054,10 @@ class SchedulingManager:
 
         if run.is_managed:
             if run.is_executable_dag:
-                # The agent will confirm when the owner's pod stops.
+                # The agent will confirm when the owner's pod stops; its map
+                # trials are under its matrices
                 if LifeCycle.is_stopping(run.status):
-                    cls._stop_pipeline_runs(run.pipeline_runs.all(), reason=reason)
+                    cls._stop_pipeline_runs(run.controller_runs.all(), reason=reason)
                 return
             if run.has_pipeline:
                 dependent_runs = Models.Run.objects.filter(
@@ -1370,7 +1372,9 @@ class SchedulingManager:
             # completion can also arrive after the owner has resumed.
             if not LifeCycle.is_done(run.status):
                 return
-            cls._stop_pipeline_runs(run.pipeline_runs.all(), reason="PipelineOwnerDone")
+            cls._stop_pipeline_runs(
+                run.controller_runs.all(), reason="PipelineOwnerDone"
+            )
 
         cls._notify_cache(run)
         cls._notify_build(run)

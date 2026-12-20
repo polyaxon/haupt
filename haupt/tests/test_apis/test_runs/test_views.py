@@ -23,7 +23,11 @@ from haupt.orchestration import operations
 from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon import settings as polyaxon_settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
-from polyaxon._constants.metadata import META_RECOMPILE
+from polyaxon._constants.metadata import (
+    META_HAS_JOBS,
+    META_HAS_MATRICES,
+    META_RECOMPILE,
+)
 from polyaxon._polyaxonfile import (
     CompiledOperationSpecification,
     OperationSpecification,
@@ -235,6 +239,17 @@ class TestRunDetailViewV1(BaseTestRunApi):
         assert resp.status_code == status.HTTP_200_OK
         new_object = self.model_class.all.get(id=self.object.id)
         assert new_object.meta_info["foo"] == "bar"
+
+    def test_patch_meta_info_keeps_a_calling_runs_kind_flags(self):
+        # Its tracking replaces its meta: the UI still lists its calls and maps
+        flags = {META_HAS_JOBS: True, META_HAS_MATRICES: True}
+        self.model_class.objects.filter(id=self.object.id).update(
+            kind=V1RunKind.DAG, runtime=V1RunKind.JOB, meta_info=flags
+        )
+        resp = self.client.patch(self.url, data={"meta_info": {"foo": "bar"}})
+        assert resp.status_code == status.HTTP_200_OK
+        new_object = self.model_class.objects.get(id=self.object.id)
+        assert new_object.meta_info == {"foo": "bar", **flags}
 
     def test_delete_from_created_schedule_archives_and_schedules_stop(self):
         assert self.model_class.objects.count() == 1

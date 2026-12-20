@@ -594,14 +594,18 @@ class SchedulingResolver(resolver.BaseResolver):
     def _resolve_matrix_params(self):
         if self.compiled_operation.matrix:
             self.apply_params(should_be_resolved=False)
+            section = self.compiled_operation.matrix.to_dict()
+            # Passed to the trials as written
+            values = section.pop("values") if section.get("verbatim") else None
+            section = CompiledOperationSpecification.apply_section_contexts(
+                config=self.compiled_operation,
+                section=section,
+                param_spec=self.param_spec,
+            )
+            if values is not None:
+                section["values"] = values
             self.compiled_operation.matrix = (
-                self.compiled_operation.matrix.__class__.read(
-                    CompiledOperationSpecification.apply_section_contexts(
-                        config=self.compiled_operation,
-                        section=self.compiled_operation.matrix.to_dict(),
-                        param_spec=self.param_spec,
-                    )
-                )
+                self.compiled_operation.matrix.__class__.read(section)
             )
 
     def resolve_pipeline(self):
@@ -636,7 +640,10 @@ class SchedulingResolver(resolver.BaseResolver):
             and self.run.pending != V1RunPending.UPLOAD
         ):
             source, source_mounts = self._get_code_source(pipeline, pipeline_spec)
-            if pipeline.is_executable_dag and self.compiled_operation.mount:
+            if source.is_executable_dag and self.run.is_matrix:
+                # A map has no pod: its trials take the code, as calls do
+                return
+            if source.is_executable_dag and self.compiled_operation.mount:
                 # A function picks its mounts from its pipeline's upload
                 self.compiled_operation = CompiledOperationSpecification.apply_preset(
                     config=self.compiled_operation,
@@ -1480,6 +1487,10 @@ class SchedulingResolver(resolver.BaseResolver):
             run.save(
                 update_fields=["original_id", "cloning_kind", "updated_at", "pending"]
             )
+            return False
+        # A matrix's state leaves out its values: it always expands, its trials
+        # reuse results one by one
+        if run.is_matrix:
             return False
         # A run reuses results only when its spec enables the cache; a DAG's
         # or a matrix's `cache` passes down to its runs

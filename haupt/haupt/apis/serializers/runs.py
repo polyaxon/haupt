@@ -18,13 +18,18 @@ from haupt.apis.serializers.base.settings import FullSettingsMixin, SettingsMixi
 from haupt.apis.serializers.base.tags import TagsMixin
 from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
-from haupt.db.managers.runs import create_run
+from haupt.db.managers.runs import PIPELINE_KIND_FLAGS, create_run
 from haupt.orchestration import operations
-from polyaxon._constants.metadata import META_CONCURRENCY, META_HAS_JOBS
+from polyaxon._constants.metadata import (
+    META_CONCURRENCY,
+    META_HAS_JOBS,
+    META_HAS_MATRICES,
+)
 from polyaxon.exceptions import PolyaxonException
 from polyaxon.schemas import (
     LifeCycle,
     ManagedBy,
+    V1MatrixKind,
     V1RunEdgeKind,
     V1RunKind,
     V1RunPending,
@@ -331,8 +336,9 @@ class RunDetailSerializer(
                     ).run_validation(incoming[META_CONCURRENCY])
                 elif META_CONCURRENCY in meta:
                     incoming[META_CONCURRENCY] = meta[META_CONCURRENCY]
-                if META_HAS_JOBS in meta:
-                    incoming[META_HAS_JOBS] = meta[META_HAS_JOBS]
+                for flag in (META_HAS_JOBS, META_HAS_MATRICES):
+                    if flag in meta:
+                        incoming[flag] = meta[flag]
             validated_data["meta_info"] = incoming
         validated_data = self.validated_tags(
             validated_data=validated_data, tags=instance.tags
@@ -499,7 +505,7 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
         return pipeline_id
 
     @staticmethod
-    def _promote_owner(owner):
+    def _promote_owner(owner, flag: str):
         if not (owner.is_job or owner.is_service):
             raise ValidationError("A function cannot join a declarative pipeline.")
         meta = owner.meta_info or {}
@@ -508,7 +514,7 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
             meta[META_CONCURRENCY] = fields.IntegerField(min_value=1).run_validation(
                 meta[META_CONCURRENCY]
             )
-        meta[META_HAS_JOBS] = True
+        meta[flag] = True
         owner.meta_info = meta
         owner.kind = V1RunKind.DAG
         owner.save(update_fields=["kind", "meta_info", "updated_at"])
@@ -517,12 +523,17 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
     @transaction.atomic
     def _save_call(cls, spec, upstream):
         child = spec.instance
-        if (
-            child.managed_by != ManagedBy.AGENT
-            or not child.is_job
-            or child.runtime != V1RunKind.JOB
-        ):
-            raise ValidationError("A function call must be an agent-managed job.")
+        is_call = child.is_job and child.runtime == V1RunKind.JOB
+        # A map: one mapping whose trials are the calls
+        is_map = (
+            child.is_matrix
+            and child.runtime == V1MatrixKind.MAPPING
+            and spec.compiled_operation.is_job_run
+        )
+        if child.managed_by != ManagedBy.AGENT or not (is_call or is_map):
+            raise ValidationError(
+                "A function call must be an agent-managed job or a mapping of jobs."
+            )
 
         # Serialize first submissions with stop and completion on the same row.
         owner = (
@@ -562,8 +573,13 @@ class OperationCreateSerializer(serializers.ModelSerializer, IsManagedMixin, Tag
             )
             if not caller_id:
                 raise ValidationError("The caller must belong to this pipeline.")
+        # The UI lists the owner's runs by the kinds it flags
+        flag = PIPELINE_KIND_FLAGS[child.kind]
         if not owner.is_executable_dag:
-            cls._promote_owner(owner)
+            cls._promote_owner(owner, flag)
+        elif not (owner.meta_info or {}).get(flag):
+            owner.meta_info = {**(owner.meta_info or {}), flag: True}
+            owner.save(update_fields=["meta_info", "updated_at"])
         child.pipeline = child.controller = owner
         child.save()
         if spec.related_instance:

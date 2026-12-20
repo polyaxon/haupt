@@ -40,6 +40,7 @@ from polyaxon._constants.metadata import (
     META_CONCURRENCY,
     META_COPY_ARTIFACTS,
     META_HAS_JOBS,
+    META_HAS_MATRICES,
     META_UPLOAD_ARTIFACTS,
 )
 from polyaxon._polyaxonfile import (
@@ -3614,6 +3615,152 @@ class TestProjectRunsCreateViewV1(BaseTest):
         assert run.status == V1Statuses.COMPILED, run.status_conditions
         assert run.meta_info[META_UPLOAD_ARTIFACTS] == "code"
         assert schedule.uuid.hex in run.content
+
+    def _map(self, owner, upstream=None, run=None, **component):
+        # `op.map()`: one mapping, its values as written
+        component["run"] = run or {
+            "kind": V1RunKind.JOB,
+            "container": {"image": "test"},
+        }
+        component["inputs"] = [{"name": "x", "type": "str"}]
+        content = {
+            "version": 1.1,
+            "kind": "operation",
+            "matrix": {
+                "kind": V1MatrixKind.MAPPING,
+                "verbatim": True,
+                "values": [{"x": "1"}, {"x": "{{ x }}"}],
+            },
+            "component": component,
+        }
+        return self._post(
+            {
+                "content": orjson_dumps(content),
+                "pipeline": owner.uuid.hex,
+                "upstream": (upstream or owner).uuid.hex,
+            }
+        )
+
+    def test_a_map_joins_its_owner_with_its_kind(self):
+        # Whichever comes first, the owner flags both kinds for the UI
+        for map_first in (True, False):
+            with self.subTest(map_first=map_first):
+                owner = self._anchor(runtime=V1RunKind.JOB)
+                if not map_first:
+                    self._create_child(owner, upstream=owner)
+                resp = self._map(owner)
+                assert resp.status_code == status.HTTP_201_CREATED, resp.data
+                sweep = Run.objects.get(uuid=resp.data["uuid"])
+                owner.refresh_from_db()
+                assert (owner.kind, owner.runtime) == (V1RunKind.DAG, V1RunKind.JOB)
+                assert owner.meta_info[META_HAS_MATRICES] is True
+                has_jobs = None if map_first else True
+                assert owner.meta_info.get(META_HAS_JOBS) is has_jobs
+                if map_first:
+                    self._create_child(owner, upstream=owner)
+                    owner.refresh_from_db()
+                    assert owner.meta_info[META_HAS_JOBS] is True
+                    assert owner.meta_info[META_HAS_MATRICES] is True
+                kind = (sweep.kind, sweep.runtime)
+                assert kind == (V1RunKind.MATRIX, V1MatrixKind.MAPPING)
+                assert sweep.pipeline_id == sweep.controller_id == owner.id
+                assert RunEdge.objects.filter(
+                    upstream=owner, downstream=sweep, kind=V1RunEdgeKind.CALL
+                ).exists()
+
+    def test_a_map_from_a_call_joins_its_owner(self):
+        owner = self._anchor(runtime=V1RunKind.JOB)
+        child = self._create_child(owner, upstream=owner)
+        resp = self._map(owner, upstream=child)
+        assert resp.status_code == status.HTTP_201_CREATED, resp.data
+        sweep = Run.objects.get(uuid=resp.data["uuid"])
+        assert sweep.pipeline_id == sweep.controller_id == owner.id
+        # The edge is from its caller
+        edge = RunEdge.objects.get(downstream=sweep)
+        assert (edge.upstream_id, edge.kind) == (child.id, V1RunEdgeKind.CALL)
+
+    def test_a_call_is_a_job_or_a_mapping_of_jobs(self):
+        owner = self._anchor(runtime=V1RunKind.JOB)
+        runs = Run.objects.count()
+        service = {"kind": V1RunKind.SERVICE, "container": {"image": "test"}}
+        resp = self._map(owner, run=service)
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        grid = {
+            "version": 1.1,
+            "kind": "operation",
+            "matrix": {
+                "kind": V1MatrixKind.GRID,
+                "params": {"x": {"kind": "choice", "value": ["1"]}},
+            },
+            "component": {
+                "inputs": [{"name": "x", "type": "str"}],
+                "run": {"kind": V1RunKind.JOB, "container": {"image": "test"}},
+            },
+        }
+        resp = self._post(
+            {
+                "content": orjson_dumps(grid),
+                "pipeline": owner.uuid.hex,
+                "upstream": owner.uuid.hex,
+            }
+        )
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert Run.objects.count() == runs
+        owner.refresh_from_db()
+        assert owner.kind == V1RunKind.JOB
+
+    def test_a_maps_trials_are_its_owners_calls(self):
+        owner = self._calling_job([".:code"])
+        resp = self._map(owner)
+        assert resp.status_code == status.HTTP_201_CREATED, resp.data
+        sweep = self._prepare(Run.objects.get(uuid=resp.data["uuid"]))
+        assert sweep.status == V1Statuses.COMPILED, sweep.status_conditions
+        trials = list(sweep.pipeline_runs.order_by("created_at"))
+        assert [t.inputs for t in trials] == [{"x": "1"}, {"x": "{{ x }}"}]
+        assert {t.controller_id for t in trials} == {owner.id}
+        # Its trials take the code: the matrix has no pod
+        assert owner.uuid.hex not in sweep.content
+        assert META_COPY_ARTIFACTS not in (sweep.meta_info or {})
+        trial = self._prepare(trials[0])
+        assert trial.status == V1Statuses.COMPILED, trial.status_conditions
+        # Once, as a call takes it
+        [copy] = self._copies(trial)
+        sources, destinations = zip(*copy["paths"])
+        assert sources == ("{}/code".format(owner.uuid.hex),)
+        assert [d.split("/")[-2] for d in destinations] == ["code"]
+
+    def test_a_maps_mounted_trials_pick_from_its_owners_upload(self):
+        owner = self._calling_job([".:code"])
+        resp = self._map(owner, mount=["./src:code"])
+        assert resp.status_code == status.HTTP_201_CREATED, resp.data
+        sweep = self._prepare(Run.objects.get(uuid=resp.data["uuid"]))
+        assert sweep.status == V1Statuses.COMPILED, sweep.status_conditions
+        assert owner.uuid.hex not in sweep.content
+        trial = self._prepare(sweep.pipeline_runs.order_by("created_at").first())
+        assert trial.status == V1Statuses.COMPILED, trial.status_conditions
+        # Only what its mount picks, once
+        [copy] = self._copies(trial)
+        ((path_from, path_to),) = copy["paths"]
+        assert path_from == "{}/code/src".format(owner.uuid.hex)
+        assert path_to.endswith("{}/code/".format(trial.uuid.hex))
+        assert META_COPY_ARTIFACTS not in (trial.meta_info or {})
+
+    def test_an_owners_end_stops_its_maps_trials(self):
+        owner = self._calling_job([".:code"])
+        resp = self._map(owner)
+        assert resp.status_code == status.HTTP_201_CREATED, resp.data
+        sweep = self._prepare(Run.objects.get(uuid=resp.data["uuid"]))
+        first, second = sweep.pipeline_runs.order_by("created_at")
+        Run.objects.filter(id=sweep.id).update(status=V1Statuses.RUNNING)
+        Run.objects.filter(id=first.id).update(status=V1Statuses.QUEUED)
+        Run.objects.filter(id=owner.id).update(status=V1Statuses.SUCCEEDED)
+        with patch("haupt.orchestration.scheduler.manager.workers.send"):
+            SchedulingManager.runs_notify_done(run_id=owner.id)
+        assert set(
+            Run.objects.filter(id__in=[sweep.id, first.id, second.id]).values_list(
+                "status", flat=True
+            )
+        ) == {V1Statuses.STOPPED}
 
     def test_a_call_needs_a_running_top_level_job(self):
         # `pipeline` takes a running job or service of this project, in no pipeline
