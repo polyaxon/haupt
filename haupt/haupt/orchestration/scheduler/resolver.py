@@ -1492,9 +1492,9 @@ class SchedulingResolver(resolver.BaseResolver):
                 update_fields=["original_id", "cloning_kind", "updated_at", "pending"]
             )
             return False
-        # A matrix's state leaves out its values: it always expands, its trials
-        # reuse results one by one
-        if run.is_matrix:
+        # A matrix's state leaves out its values, a schedule's its timing: they
+        # always expand, their runs reuse results one by one
+        if run.is_matrix or run.is_schedule:
             return False
         # A run reuses results only when its spec enables the cache; a DAG's
         # or a matrix's `cache` passes down to its runs
