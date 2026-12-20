@@ -61,6 +61,7 @@ from polyaxon._polyaxonfile.manager import (
     get_op_from_schedule,
     get_ops_from_suggestions,
 )
+from polyaxon._polyaxonfile.specs.libs.parser import PolyaxonfileParser
 from polyaxon._schemas.lifecycle import ManagedBy
 from polyaxon._utils.fqn_utils import (
     get_project_instance,
@@ -595,15 +596,14 @@ class SchedulingResolver(resolver.BaseResolver):
         if self.compiled_operation.matrix:
             self.apply_params(should_be_resolved=False)
             section = self.compiled_operation.matrix.to_dict()
-            # Passed to the trials as written
-            values = section.pop("values") if section.get("verbatim") else None
+            # Left for the trials: their name suffix and verbatim values
+            kept = PolyaxonfileParser.pop_unparsed_matrix_fields(section)
             section = CompiledOperationSpecification.apply_section_contexts(
                 config=self.compiled_operation,
                 section=section,
                 param_spec=self.param_spec,
             )
-            if values is not None:
-                section["values"] = values
+            section.update(kept)
             self.compiled_operation.matrix = (
                 self.compiled_operation.matrix.__class__.read(section)
             )
