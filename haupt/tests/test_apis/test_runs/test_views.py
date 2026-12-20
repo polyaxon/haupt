@@ -192,6 +192,27 @@ class TestRunDetailViewV1(BaseTestRunApi):
         new_object = self.model_class.objects.get(id=self.object.id)
         assert new_object.name == data["name"]
 
+    def test_overlapping_merges_keep_both_writes(self):
+        # The worker publishes `result` while the sidecar publishes metrics: each
+        # request loads the run before the other one saves
+        for field, first, second, merged in [
+            ("outputs", {"result": 5}, {"loss": 0.1}, {"result": 5, "loss": 0.1}),
+            ("inputs", {"a": 1}, {"b": 2}, {"a": 1, "b": 2}),
+            ("tags", ["a"], ["b"], ["a", "b"]),
+        ]:
+            requests = [
+                (self.model_class.objects.get(id=self.object.id), value)
+                for value in (first, second)
+            ]
+            for instance, value in requests:
+                serializer = self.serializer_class(
+                    instance, data={field: value, "merge": True}, partial=True
+                )
+                serializer.is_valid(raise_exception=True)
+                serializer.save()
+            self.object.refresh_from_db()
+            assert getattr(self.object, field) == merged, field
+
     def test_patch_exp_io(self):
         # Update inputs
         assert self.object.inputs is None

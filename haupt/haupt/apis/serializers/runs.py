@@ -322,11 +322,17 @@ class RunDetailSerializer(
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        # A merge starts from the saved values: another request may have changed them
+        merged = ("inputs", "outputs", "tags") if validated_data.get("merge") else ()
+        locked = [f for f in merged if f in validated_data]
         if "meta_info" in validated_data:
+            locked += ["kind", "runtime", "meta_info"]
+        if locked:
             instance.refresh_from_db(
-                fields=["kind", "runtime", "meta_info"],
+                fields=locked,
                 from_queryset=Models.Run.all.select_for_update(),
             )
+        if "meta_info" in validated_data:
             meta = instance.meta_info or {}
             incoming = validated_data["meta_info"] or {}
             if instance.is_executable_dag:
