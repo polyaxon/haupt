@@ -9,10 +9,17 @@ from polyaxon.schemas import V1CloningKind, V1RunEdgeKind
 
 
 class TestResolveParams(TestCase):
-    def test_edge_values_resolve_falsy_and_none_outputs(self):
+    def test_edge_values_resolve_as_stored(self):
         user = UserFactory()
         project = ProjectFactory()
-        outputs = {"zero": 0, "off": False, "empty": {}, "none": None}
+        outputs = {
+            "zero": 0,
+            "off": False,
+            "empty": {},
+            "none": None,
+            # An `artifacts` value, which the run's init container reads
+            "model": {"files": ["uuid1/outputs/result/model.pt"]},
+        }
         upstream = RunFactory(project=project, user=user, outputs=outputs)
         ref = "runs.{}".format(upstream.uuid.hex)
         names = list(outputs) + ["missing"]
