@@ -15,15 +15,14 @@ STATUS_UPDATE_COLUMNS_DEFER = [
     "description",
     "inputs",
     "outputs",
+    "params",
     "tags",
-    "description",
     "live_state",
     "readme",
     "content",
-    "managed_by",
+    "raw_content",
     "pending",
     "controller",
-    "pipeline",
     "state",
 ]
 DEFAULT_COLUMNS_DEFER = ["description", "readme", "content", "raw_content"]

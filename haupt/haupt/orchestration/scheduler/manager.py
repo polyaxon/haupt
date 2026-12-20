@@ -573,7 +573,7 @@ class SchedulingManager:
             workers.send(SchedulerCeleryTasks.RUNS_PREPARE, kwargs={"run_id": run_id})
 
     @classmethod
-    def _trigger_downstream(cls, runs: List[Models.Run], is_skipped: bool = False):
+    def _trigger_downstream(cls, runs: QuerySet, is_skipped: bool = False):
         for down_run in runs:
             op_spec = read_polyaxonfile(down_run.raw_content)
             if is_skipped and op_spec.skip_on_upstream_skip:
@@ -805,7 +805,7 @@ class SchedulingManager:
         if only:
             query = query.only(*only)
         if defer:
-            query = query.only(*defer)
+            query = query.defer(*defer)
         if prefetch:
             query = query.select_related(*prefetch)
 
@@ -1396,11 +1396,11 @@ class SchedulingManager:
             status=V1Statuses.CREATED,
         )
         cls._trigger_downstream(
-            [r for r in downstream_runs if r.pending is None],
+            downstream_runs.filter(pending=None),
             is_skipped=LifeCycle.skipped(run.status),
         )
 
-        if not downstream_runs:
+        if not downstream_runs.exists():
             workers.send(
                 SchedulerCeleryTasks.RUNS_CHECK_PIPELINE,
                 kwargs={"run_id": run.pipeline_id},

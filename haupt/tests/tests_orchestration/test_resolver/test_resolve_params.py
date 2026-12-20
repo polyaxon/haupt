@@ -38,6 +38,19 @@ class TestResolveParams(TestCase):
         # A missing output stays a ref, and fails the compile
         assert params["missing"]["ref"] == ref
 
+    def test_edges_without_values_skip_the_upstream(self):
+        # A call's edge orders nothing and passes nothing: its caller isn't read
+        user = UserFactory()
+        project = ProjectFactory()
+        caller = RunFactory(project=project, user=user, outputs={"x": 1})
+        run = RunFactory(project=project, user=user, params={"lr": {"value": 1}})
+        RunEdge.objects.create(upstream=caller, downstream=run, kind=V1RunEdgeKind.CALL)
+
+        with self.assertNumQueries(1):
+            params = SchedulingResolver._resolve_params(run=run)
+
+        assert params == {"lr": {"value": 1}}
+
     def test_cache_hits_resolve_from_their_original(self):
         user = UserFactory()
         project = ProjectFactory()

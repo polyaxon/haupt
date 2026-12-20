@@ -447,6 +447,8 @@ class SchedulingResolver(resolver.BaseResolver):
 
         # We get all run edges's values and then we resolve against the inputs/outputs
         edges = run.upstream_edges.exclude(values__isnull=True)
+        if not edges:
+            return params
         queryset_without_cache = cls._get_edge_queryset(
             run.upstream_runs.exclude(cloning_kind=V1CloningKind.CACHE)
         )
@@ -1168,8 +1170,10 @@ class SchedulingResolver(resolver.BaseResolver):
 
     @staticmethod
     def _read_pipeline_spec(run: BaseRun) -> V1CompiledOperation:
-        # Without its ops' and components' specs: each op of a large DAG reads it
+        # Without its ops' and components' specs, or its matrix: each op of a large
+        # DAG, and each trial of a large matrix, reads it
         content = orjson_loads(run.content)
+        content.pop("matrix", None)
         content["run"].pop("operations", None)
         content["run"].pop("components", None)
         return CompiledOperationSpecification.read(content)

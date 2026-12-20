@@ -52,10 +52,12 @@ def _get_resolver(run, compiled_operation):
 
 class TestPassDownUploadedArtifacts(TestCase):
     @staticmethod
-    def _make_run(meta_info=None, mount=None):
+    def _make_run(meta_info=None, mount=None, matrix=None):
         values = get_fxt_job_with_inputs()
         if mount:
             values["mount"] = mount
+        if matrix:
+            values["matrix"] = matrix
         run = MagicMock()
         run.controller_id = None
         run.is_executable_dag = False
@@ -88,6 +90,18 @@ class TestPassDownUploadedArtifacts(TestCase):
     def test_mounts(self):
         # A mount without a destination lands in the run root, copied with it
         run = self._make_run(mount=["./notes"])
+        assert self._pass_down_uploaded_artifacts(run) == {
+            META_COPY_ARTIFACTS: {"dirs": [run.uuid.hex]},
+        }
+
+    def test_mounts_of_a_matrix(self):
+        # Each trial reads its parent: without the values, with the mounts
+        run = self._make_run(
+            mount=["./src:code"],
+            matrix={"kind": "mapping", "values": [{"lr": 0.1}, {"lr": 0.2}]},
+        )
+        assert "matrix" in run.content
+        assert SchedulingResolver._read_pipeline_spec(run).matrix is None
         assert self._pass_down_uploaded_artifacts(run) == {
             META_COPY_ARTIFACTS: {"dirs": [run.uuid.hex]},
         }
