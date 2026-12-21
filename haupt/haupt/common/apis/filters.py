@@ -97,11 +97,11 @@ class OrderingFilter(BaseOrderingFilter):
             if field in proxy_fields:
                 _proxy = proxy_fields[field]
                 if _proxy.get("annotate"):
+                    expression = KeyTransform(suffix, _proxy["field"])
                     if negation:
-                        result_fields.append(F(suffix).desc(nulls_last=True))
+                        result_fields.append(expression.desc(nulls_last=True))
                     else:
-                        result_fields.append(suffix)
-                    annotation[suffix] = KeyTransform(suffix, _proxy["field"])
+                        result_fields.append(expression.asc())
                 else:
                     if negation:
                         result_fields.append(F(_proxy["field"]).desc(nulls_last=True))

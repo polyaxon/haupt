@@ -1152,6 +1152,8 @@ class TestProjectRunsListViewV1(BaseTest):
                 "int_value": int_values[i],
                 "float_value": float_values[i],
             }
+            if i < 2:
+                obj.inputs["x'"] = int_values[i]
             obj.tags = tags[i]
             obj.save()
 
@@ -1336,6 +1338,17 @@ class TestProjectRunsListViewV1(BaseTest):
         data = resp.data["results"]
         assert len(data) == self.queryset.count()
         assert data[0]["inputs"]["optimizer"] < data[-1]["inputs"]["optimizer"]
+
+        # A key with an apostrophe sorts by its value, missing values last
+        resp = self.client.get(self.url + "?sort=-params.x%27")
+        assert resp.status_code == status.HTTP_200_OK
+        assert [d["inputs"].get("x'") for d in resp.data["results"]] == [2, 1, None]
+
+        resp = self.client.get(self.url + "?sort=params.x%27")
+        assert resp.status_code == status.HTTP_200_OK
+        values = [d["inputs"].get("x'") for d in resp.data["results"]]
+        assert len(values) == len(self.objects)
+        assert [v for v in values if v is not None] == [1, 2]
 
         # Artifacts
         resp = self.client.get(
