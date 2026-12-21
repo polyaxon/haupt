@@ -1498,10 +1498,7 @@ class SchedulingResolver(resolver.BaseResolver):
             return False
         # A run reuses results only when its spec enables the cache; a DAG's
         # or a matrix's `cache` passes down to its runs
-        if (
-            not compiled_operation.cache
-            or compiled_operation.cache.disable is not False
-        ):
+        if not compiled_operation.cache or not compiled_operation.cache.is_enabled:
             return False
         # Cache is disabled by default for cloned ops
         if run.original_id:
