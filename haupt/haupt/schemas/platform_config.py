@@ -241,6 +241,12 @@ class PlatformConfig(BaseSchemaModel):
     rest_throttle_rates_auth: Optional[int] = Field(
         alias="POLYAXON_THROTTLE_RATES_AUTH", default=20
     )
+    rest_throttle_rates_auth_login: Optional[int] = Field(
+        alias="POLYAXON_THROTTLE_RATES_AUTH_LOGIN", default=20
+    )
+    rest_throttle_rates_auth_email: Optional[int] = Field(
+        alias="POLYAXON_THROTTLE_RATES_AUTH_EMAIL", default=2
+    )
     rest_throttle_rates_user: Optional[int] = Field(
         alias="POLYAXON_THROTTLE_RATES_USER", default=240
     )
@@ -264,6 +270,9 @@ class PlatformConfig(BaseSchemaModel):
     )
     rest_throttle_rates_checks: Optional[int] = Field(
         alias="POLYAXON_THROTTLE_RATES_CHECKS", default=10
+    )
+    rest_throttle_num_proxies: Optional[int] = Field(
+        alias="POLYAXON_THROTTLE_NUM_PROXIES", default=None, ge=1
     )
     services_analytics_backend: Optional[str] = Field(
         alias="POLYAXON_ANALYTICS_BACKEND", default=None

@@ -146,8 +146,27 @@ class TestConfigReader(TestCase):
                 {
                     "POLYAXON_ENVIRONMENT": "testing",
                     "POLYAXON_THROTTLE_RATES_RUN_CREATE": "600",
+                    "POLYAXON_THROTTLE_RATES_AUTH_LOGIN": "30",
+                    "POLYAXON_THROTTLE_RATES_AUTH_EMAIL": "5",
+                    "POLYAXON_THROTTLE_NUM_PROXIES": "2",
                 },
             ]
         )
         config = PlatformConfig.from_dict(config.data)
         assert config.rest_throttle_rates_run_create == 600
+        assert config.rest_throttle_rates_auth_login == 30
+        assert config.rest_throttle_rates_auth_email == 5
+        assert config.rest_throttle_num_proxies == 2
+
+    def test_zero_throttle_num_proxies_raises(self):
+        config = ConfigReader.read_configs(
+            [
+                CONFIG_FILE,
+                {
+                    "POLYAXON_ENVIRONMENT": "testing",
+                    "POLYAXON_THROTTLE_NUM_PROXIES": "0",
+                },
+            ]
+        )
+        with self.assertRaises(ValidationError):
+            PlatformConfig.from_dict(config.data)
