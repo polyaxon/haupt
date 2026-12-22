@@ -8,6 +8,7 @@ from haupt.common import conf
 from haupt.common.options.registry.installation import ORGANIZATION_ID
 from haupt.db.managers.dummy_key import get_dummy_key
 from polyaxon._cli.session import get_compatibility
+from polyaxon._config.spec import ConfigSpec
 from polyaxon._schemas.cli import CliConfig
 from polyaxon._services.values import PolyaxonServices
 
@@ -20,7 +21,9 @@ class HealthView(APIView):
 
     def get_config(self):
         try:
-            return CliConfig.read(self.HEALTH_FILE, config_type=".json")
+            return CliConfig.read(
+                ConfigSpec(self.HEALTH_FILE, config_type=".json", allow_files=True)
+            )
         except Exception:  # noqa
             return
 
@@ -35,6 +38,7 @@ class HealthView(APIView):
                 service=PolyaxonServices.PLATFORM,
                 version=config.current_version,
                 is_cli=False,
+                set_config=False,
             )
             config.compatibility = compatibility.to_dict() if compatibility else None
             config.last_check = now()
