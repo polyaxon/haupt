@@ -26,6 +26,7 @@ from polyaxon._connections import V1BucketConnection, V1Connection, V1Connection
 from polyaxon._constants.metadata import (
     META_HAS_JOBS,
     META_HAS_MATRICES,
+    META_HAS_SERVICES,
     META_RECOMPILE,
 )
 from polyaxon._polyaxonfile import (
@@ -271,6 +272,23 @@ class TestRunDetailViewV1(BaseTestRunApi):
         assert resp.status_code == status.HTTP_200_OK
         new_object = self.model_class.objects.get(id=self.object.id)
         assert new_object.meta_info == {"foo": "bar", **flags}
+
+    def test_reset_meta_info_keeps_a_dags_kind_flags(self):
+        flags = {META_HAS_JOBS: True, META_HAS_SERVICES: True}
+        self.model_class.objects.filter(id=self.object.id).update(
+            kind=V1RunKind.DAG, runtime=V1RunKind.DAG, meta_info={"old": 1, **flags}
+        )
+        for data, expected in [
+            ({"meta_info": {"concurrency": 5}}, {"concurrency": 5}),
+            (
+                {"meta_info": {"foo": "bar"}, "merge": True},
+                {"concurrency": 5, "foo": "bar"},
+            ),
+        ]:
+            resp = self.client.patch(self.url, data=data)
+            assert resp.status_code == status.HTTP_200_OK
+            self.object.refresh_from_db()
+            assert self.object.meta_info == {**expected, **flags}
 
     def test_delete_from_created_schedule_archives_and_schedules_stop(self):
         assert self.model_class.objects.count() == 1

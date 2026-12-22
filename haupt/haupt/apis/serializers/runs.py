@@ -20,11 +20,7 @@ from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
 from haupt.db.managers.runs import PIPELINE_KIND_FLAGS, create_run
 from haupt.orchestration import operations
-from polyaxon._constants.metadata import (
-    META_CONCURRENCY,
-    META_HAS_JOBS,
-    META_HAS_MATRICES,
-)
+from polyaxon._constants.metadata import META_CONCURRENCY
 from polyaxon.exceptions import PolyaxonException
 from polyaxon.schemas import (
     LifeCycle,
@@ -342,7 +338,8 @@ class RunDetailSerializer(
                     ).run_validation(incoming[META_CONCURRENCY])
                 elif META_CONCURRENCY in meta:
                     incoming[META_CONCURRENCY] = meta[META_CONCURRENCY]
-                for flag in (META_HAS_JOBS, META_HAS_MATRICES):
+            if instance.has_pipeline:
+                for flag in PIPELINE_KIND_FLAGS.values():
                     if flag in meta:
                         incoming[flag] = meta[flag]
             validated_data["meta_info"] = incoming
