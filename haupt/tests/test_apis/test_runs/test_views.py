@@ -281,7 +281,7 @@ class TestRunDetailViewV1(BaseTestRunApi):
         for data, expected in [
             ({"meta_info": {"concurrency": 5}}, {"concurrency": 5}),
             (
-                {"meta_info": {"foo": "bar"}, "merge": True},
+                {"meta_info": {"foo": "bar", META_HAS_JOBS: False}, "merge": True},
                 {"concurrency": 5, "foo": "bar"},
             ),
         ]:
