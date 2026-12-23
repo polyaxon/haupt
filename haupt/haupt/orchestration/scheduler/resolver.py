@@ -1154,6 +1154,8 @@ class SchedulingResolver(resolver.BaseResolver):
         run_patch = {}
         if run_config.environment:
             run_patch["environment"] = run_config.environment.to_dict()
+        if run_config.kubernetes:
+            run_patch["kubernetes"] = run_config.kubernetes.to_dict()
         if run_config.connections:
             run_patch["connections"] = run_config.connections
         if run_config.volumes:
