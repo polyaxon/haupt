@@ -23,11 +23,12 @@ async def handle_posted_data(
 ) -> str:
     filename = content_file.name
     tmp_path = "{}/{}".format(root_path, os.path.basename(filename)).rstrip("/")
+    run_path = root_path
     if path:
         normalized = os.path.normpath(path.strip("/"))
         if normalized.startswith("..") or os.path.isabs(normalized):
             raise ValueError("Invalid path: traversal detected")
-        root_path = "{}/{}".format(root_path, normalized).rstrip("/")
+        root_path = os.path.normpath("{}/{}".format(root_path, normalized))
         if is_file:
             root_path = "{}/{}".format(root_path, os.path.basename(filename))
     else:
@@ -48,7 +49,9 @@ async def handle_posted_data(
         store_path=store_path, subpath=root_path, entity=V1ProjectFeature.RUNTIME
     )
 
-    if overwrite and os.path.exists(full_filepath):
+    # On a volume, the run's folder also holds its other uploads, outputs and logs
+    is_run_folder = root_path == run_path and store_full_path == full_filepath
+    if overwrite and not is_run_folder and os.path.exists(full_filepath):
         delete_path(full_filepath)
     if not overwrite and os.path.exists(full_filepath):
         return full_filepath
