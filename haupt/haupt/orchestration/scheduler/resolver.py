@@ -1474,12 +1474,18 @@ class SchedulingResolver(resolver.BaseResolver):
         queryset = Models.Run.objects.filter(
             state=run.state, kind__in=kinds, runtime=run.runtime
         ).exclude(id=run.id)
+        # A cache hit never ran, its results belong to another run
+        queryset = queryset.exclude(cloning_kind=V1CloningKind.CACHE)
         if filters:
             queryset = queryset.filter(**filters)
         if excludes:
             queryset = queryset.exclude(**excludes)
 
-        return queryset.order_by("created_at").only("id", "original").last()
+        return (
+            queryset.order_by("created_at")
+            .only("id", "status", "finished_at", "outputs")
+            .last()
+        )
 
     @classmethod
     def _is_cache_hit(
@@ -1541,7 +1547,6 @@ class SchedulingResolver(resolver.BaseResolver):
             return False
 
         # Check if cache has expired
-        cached = cached.original if cached.original else cached
         if (
             compiled_operation.cache
             and compiled_operation.cache.ttl is not None
