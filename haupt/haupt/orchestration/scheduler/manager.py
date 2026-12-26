@@ -543,18 +543,20 @@ class SchedulingManager:
          * can start
         """
         one_done = cls._is_upstream_one_done(run=run)
-        # Early opt-out if not upstream is done
         if not one_done:
             return False, False
         if op_spec.trigger == V1TriggerPolicy.ONE_DONE:
             return one_done, one_done
-        if op_spec.trigger == V1TriggerPolicy.ONE_SUCCEEDED:
-            return one_done, cls._is_upstream_one_succeeded(run=run)
-        if op_spec.trigger == V1TriggerPolicy.ONE_FAILED:
-            return one_done, cls._is_upstream_one_failed(run=run)
 
+        # Check for unfinished upstreams first so a late match cannot be missed.
         all_done = cls._is_upstream_all_done(run=run)
-        # Early opt-out if not upstream is done
+        if op_spec.trigger == V1TriggerPolicy.ONE_SUCCEEDED:
+            matched = cls._is_upstream_one_succeeded(run=run)
+            return matched or all_done, matched
+        if op_spec.trigger == V1TriggerPolicy.ONE_FAILED:
+            matched = cls._is_upstream_one_failed(run=run)
+            return matched or all_done, matched
+
         if not all_done:
             return False, False
         if op_spec.trigger == V1TriggerPolicy.ALL_DONE:

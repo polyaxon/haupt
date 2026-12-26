@@ -8,10 +8,12 @@ from haupt.db.queries.runs import STATUS_UPDATE_COLUMNS_DEFER
 from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon.schemas import (
     ManagedBy,
+    V1Operation,
     V1RunEdgeKind,
     V1RunKind,
     V1RunPending,
     V1Statuses,
+    V1TriggerPolicy,
 )
 from tests.test_background.case import BaseTest
 
@@ -69,3 +71,60 @@ class TestRunsCheckPipeline(BaseTest):
                 {"run_id": pipeline.id},
             )
         ]
+
+    def test_one_trigger_completion_order(self):
+        failed, succeeded = V1Statuses.FAILED, V1Statuses.SUCCEEDED
+        for trigger, match, miss in (
+            (V1TriggerPolicy.ONE_FAILED, failed, succeeded),
+            (V1TriggerPolicy.ONE_SUCCEEDED, succeeded, failed),
+        ):
+            for first, second in (
+                (match, miss),
+                (miss, match),
+                (match, match),
+                (miss, miss),
+            ):
+                with self.subTest(trigger=trigger, first=first, second=second):
+                    self._check_completion_order(trigger, first, second, match)
+
+    def _check_completion_order(self, trigger, first, second, match):
+        pipeline = self._pipeline()
+        a = self._run(pipeline=pipeline, status=first)
+        b = self._run(pipeline=pipeline, status=V1Statuses.RUNNING)
+        child = self._run(
+            pipeline=pipeline,
+            status=V1Statuses.CREATED,
+            raw_content=V1Operation(trigger=trigger).to_source_json(),
+        )
+        for upstream in (a, b):
+            Models.RunEdge.objects.create(
+                upstream=upstream, downstream=child, kind=V1RunEdgeKind.DAG
+            )
+
+        prepared = []
+
+        def dispatch(task_name, kwargs=None, **_):
+            if task_name == SchedulerCeleryTasks.RUNS_PREPARE:
+                prepared.append(kwargs["run_id"])
+                SchedulingManager.runs_prepare(**kwargs, start=False)
+
+        with (
+            patch("haupt.common.workers.send", dispatch),
+            patch.object(SchedulingManager, "_resolve", return_value=(None, None)),
+        ):
+            SchedulingManager.runs_notify_done(run_id=a.id)
+            child.refresh_from_db()
+            assert child.status == (
+                V1Statuses.COMPILED if first == match else V1Statuses.CREATED
+            )
+
+            b.status = second
+            b.save(update_fields=["status"])
+            SchedulingManager.runs_notify_done(run_id=b.id)
+            child.refresh_from_db()
+            if match in (first, second):
+                assert prepared == [child.id]
+                assert child.status == V1Statuses.COMPILED
+            else:
+                assert prepared == []
+                assert child.status == V1Statuses.UPSTREAM_FAILED
