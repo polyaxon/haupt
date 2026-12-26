@@ -197,9 +197,14 @@ def new_run_stop_status(
     new_run_status(run=run, condition=condition)
 
 
+@transaction.atomic
 def new_run_stopping_status(
     run: Models.Run, message: str, meta_info: Optional[Dict] = None
 ) -> bool:
+    # The agent may have scheduled the run since the API loaded it.
+    run.refresh_from_db(
+        fields=["status"], from_queryset=run.__class__.all.select_for_update()
+    )
     if LifeCycle.is_done(run.status, progressing=True):
         return False
 

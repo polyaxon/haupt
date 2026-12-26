@@ -379,3 +379,51 @@ class TestStatuses(TestCase):
         self.run.refresh_from_db()
         assert self.run.status == V1Statuses.STOPPING
         assert self.run.status_conditions == conditions
+
+    def _load_compiled_run(self):
+        new_run_status(
+            self.run,
+            condition=V1StatusCondition.get_condition(
+                type=V1Statuses.COMPILED, status=True, reason="SchedulerPrepare"
+            ),
+        )
+        return Run.objects.get(pk=self.run.pk)
+
+    @patch("haupt.common.auditor.record")
+    def test_stop_after_scheduling_uses_stopping(self, auditor_record):
+        stale = self._load_compiled_run()
+        new_run_status(
+            self.run,
+            condition=V1StatusCondition.get_condition(
+                type=V1Statuses.SCHEDULED, status=True, reason="AgentController"
+            ),
+        )
+        auditor_record.reset_mock()
+
+        assert new_run_stopping_status(stale, message="stop") is True
+        self.run.refresh_from_db()
+        assert self.run.status == V1Statuses.STOPPING
+        assert [c["type"] for c in self.run.status_conditions[-2:]] == [
+            V1Statuses.SCHEDULED,
+            V1Statuses.STOPPING,
+        ]
+        auditor_record.assert_not_called()
+
+    @patch("haupt.common.auditor.record")
+    def test_stop_after_success_is_ignored(self, auditor_record):
+        stale = self._load_compiled_run()
+        new_run_status(
+            self.run,
+            condition=V1StatusCondition.get_condition(
+                type=V1Statuses.SUCCEEDED, status=True, reason="AgentController"
+            ),
+        )
+        self.run.refresh_from_db()
+        conditions = self.run.status_conditions
+        auditor_record.reset_mock()
+
+        assert new_run_stopping_status(stale, message="stop") is False
+        self.run.refresh_from_db()
+        assert self.run.status == V1Statuses.SUCCEEDED
+        assert self.run.status_conditions == conditions
+        auditor_record.assert_not_called()
