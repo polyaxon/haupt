@@ -307,6 +307,28 @@ class TestRunDetailViewV1(BaseTestRunApi):
             self.object.refresh_from_db()
             assert self.object.meta_info == {**expected, **flags}
 
+    def test_update_concurrency_of_a_calling_run(self):
+        self.model_class.objects.filter(id=self.object.id).update(
+            kind=V1RunKind.DAG,
+            runtime=V1RunKind.JOB,
+            meta_info={"concurrency": 10, "foo": "bar"},
+        )
+        # The UI sends null to remove the limit
+        for value, code, saved in [
+            (2, status.HTTP_200_OK, 2),
+            (0, status.HTTP_400_BAD_REQUEST, 2),
+            (-1, status.HTTP_400_BAD_REQUEST, 2),
+            ("abc", status.HTTP_400_BAD_REQUEST, 2),
+            (None, status.HTTP_200_OK, None),
+        ]:
+            with self.subTest(value=value):
+                resp = self.client.patch(
+                    self.url, data={"meta_info": {"concurrency": value}, "merge": True}
+                )
+                assert resp.status_code == code
+                self.object.refresh_from_db()
+                assert self.object.meta_info == {"concurrency": saved, "foo": "bar"}
+
     def test_delete_from_created_schedule_archives_and_schedules_stop(self):
         assert self.model_class.objects.count() == 1
         with patch("haupt.common.workers.send") as workers_send:

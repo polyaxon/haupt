@@ -324,7 +324,7 @@ class RunDetailSerializer(
             if instance.is_executable_dag:
                 if META_CONCURRENCY in incoming:
                     incoming[META_CONCURRENCY] = fields.IntegerField(
-                        min_value=1
+                        min_value=1, allow_null=True
                     ).run_validation(incoming[META_CONCURRENCY])
                 elif META_CONCURRENCY in meta:
                     incoming[META_CONCURRENCY] = meta[META_CONCURRENCY]
