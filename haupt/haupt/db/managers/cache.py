@@ -1,3 +1,4 @@
+import re
 from typing import List, Optional
 import uuid
 
@@ -48,6 +49,8 @@ def get_state_from_container(container: V1Container):
         return None
 
     result = ""
+    if container.image:
+        result += "image-" + container.image
     if container.command:
         result += "cmd-" + str(
             [str(c) for c in to_list(container.command, check_none=True) if c]
@@ -56,6 +59,10 @@ def get_state_from_container(container: V1Container):
         result += "args-" + str(
             [str(c) for c in to_list(container.args, check_none=True) if c]
         )
+    if container.env:
+        result += "env-" + str(container.env)
+    if container.env_from:
+        result += "envFrom-" + str(container.env_from)
 
     return result
 
@@ -157,6 +164,9 @@ def get_run_state(
         connections=connections,
         containers=containers,
     )
+    # The scheduled time is rendered after this lookup
+    if re.search(r"\bglobals\W+schedule_at\b", run_state):
+        return None
 
     if not run_state:
         return None

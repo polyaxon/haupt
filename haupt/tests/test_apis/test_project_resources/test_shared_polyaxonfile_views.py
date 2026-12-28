@@ -17,12 +17,13 @@ from haupt.db.models.runs import Run
 from haupt.orchestration.scheduler.manager import SchedulingManager
 from polyaxon import settings as polyaxon_settings
 from polyaxon._connections import V1BucketConnection, V1Connection, V1ConnectionKind
+from polyaxon._constants.metadata import META_DESTINATION_IMAGE, META_UPLOAD_ARTIFACTS
 from polyaxon._flow.polyaxonfile import V1Polyaxonfile
 from polyaxon._polyaxonfile import CompiledOperationSpecification
 from polyaxon._polyaxonfile.specs import read_polyaxonfile
 from polyaxon._schemas.agent import AgentConfig
 from polyaxon.api import API_V1
-from polyaxon.schemas import V1RunKind, V1Statuses
+from polyaxon.schemas import V1RunKind, V1RunPending, V1Statuses
 from tests.base.case import BaseTest
 
 
@@ -41,6 +42,490 @@ class TestSharedPolyaxonfileViews(BaseTest):
                 schema_=V1BucketConnection(bucket="gs//:foo"),
             ),
         )
+
+    def _submit_cache_run(self, source, restart=None, **fields):
+        url = f"{self.url}{restart.uuid.hex}/restart/" if restart else self.url
+        data = {"content": orjson_dumps(source), **fields}
+        with patch("haupt.common.workers.send"):
+            response = self.client.post(url, data)
+        assert response.status_code == status.HTTP_201_CREATED, response.data
+        return Run.objects.get(uuid=response.data["uuid"])
+
+    def _prepare_cache_run(self, run):
+        with patch.object(polyaxon_settings, "AGENT_CONFIG", self.agent_config):
+            SchedulingManager.runs_prepare(run_id=run.id, start=False)
+        run.refresh_from_db()
+        assert run.status in (V1Statuses.COMPILED, V1Statuses.SUCCEEDED), (
+            run.status_conditions
+        )
+
+    def test_cache_uses_the_patched_container(self):
+        source = {
+            "component": {"run": {"kind": "job", "container": {"image": "app:1"}}},
+            "cache": {"enable": True},
+        }
+        first = self._submit_cache_run(source)
+        self._prepare_cache_run(first)
+        assert first.state
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        same = self._submit_cache_run(source)
+        self._prepare_cache_run(same)
+        assert same.original_id == first.id
+
+        for change in (
+            {"image": "app:2"},
+            {"env": [{"name": "MODE", "value": "test"}]},
+            {"envFrom": [{"configMapRef": {"name": "settings"}}]},
+        ):
+            with self.subTest(change=change):
+                source["runPatch"] = {"container": change}
+                changed = self._submit_cache_run(source)
+                self._prepare_cache_run(changed)
+                assert changed.original_id is None
+                assert changed.state != first.state
+
+        source["cache"]["sections"] = []
+        excluded = self._submit_cache_run(source)
+        self._prepare_cache_run(excluded)
+        assert excluded.state is None
+
+    def test_cache_reuses_a_job_with_a_run_outputs_path(self):
+        source = {
+            "cache": {"enable": True},
+            "run": {
+                "kind": "job",
+                "container": {
+                    "image": "app:1",
+                    "args": ["--out={{ globals.run_outputs_path }}"],
+                },
+            },
+        }
+        first = self._submit_cache_run(source)
+        self._prepare_cache_run(first)
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        again = self._submit_cache_run(source)
+        self._prepare_cache_run(again)
+        assert again.original_id == first.id
+
+    def test_image_only_job_cannot_reuse_a_different_upload(self):
+        source = {
+            "cache": {"enable": True},
+            "run": {"kind": "job", "container": {"image": "app:1"}},
+        }
+        plain = self._submit_cache_run(source)
+        self._prepare_cache_run(plain)
+        Run.objects.filter(id=plain.id).update(status=V1Statuses.SUCCEEDED)
+
+        # A run can compile before the upload finishes or after approval.
+        for fields in (
+            {"pending": V1RunPending.UPLOAD},
+            {"meta_info": {META_UPLOAD_ARTIFACTS: "code"}},
+        ):
+            uploaded = self._submit_cache_run(source)
+            Run.objects.filter(id=uploaded.id).update(**fields)
+            self._prepare_cache_run(uploaded)
+            assert uploaded.original_id is None
+            assert uploaded.state is None
+            Run.objects.filter(id=uploaded.id).update(status=V1Statuses.SUCCEEDED)
+
+        mounted = self._submit_cache_run({**source, "mount": [".:code"]})
+        self._prepare_cache_run(mounted)
+        assert mounted.state is None
+
+        again = self._submit_cache_run(source)
+        self._prepare_cache_run(again)
+        assert again.original_id == plain.id
+
+    def test_cache_uses_only_selected_inputs_and_sections(self):
+        def prepare(count, other, image):
+            run = self._submit_cache_run(
+                {
+                    "component": {
+                        "inputs": [
+                            {"name": "count", "type": "int"},
+                            {"name": "other", "type": "int"},
+                        ],
+                        "run": {"kind": "job", "container": {"image": "app:1"}},
+                    },
+                    "params": {"count": count, "other": other},
+                    "runPatch": {"container": {"image": image}},
+                    "cache": {"enable": True, "io": ["count"], "sections": []},
+                }
+            )
+            self._prepare_cache_run(run)
+            return run
+
+        first = prepare(1, 2, "app:1")
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        assert prepare(1, 3, "app:2").original_id == first.id
+        assert prepare(2, 2, "app:1").original_id is None
+
+    def test_cache_ignores_only_the_built_image(self):
+        def prepare(image, init_image="setup:1", mode="train"):
+            run = self._submit_cache_run(
+                {
+                    "cache": {"enable": True},
+                    "component": {
+                        "run": {"kind": "job", "container": {"command": ["train"]}}
+                    },
+                    "runPatch": {
+                        "container": {
+                            "image": image,
+                            "env": [{"name": "MODE", "value": mode}],
+                        },
+                        "init": [{"container": {"image": init_image}}],
+                    },
+                }
+            )
+            Run.objects.filter(id=run.id).update(
+                meta_info={META_DESTINATION_IMAGE: image}
+            )
+            self._prepare_cache_run(run)
+            compiled = CompiledOperationSpecification.read(run.content)
+            assert compiled.run.container.image == image
+            return run
+
+        first = prepare("app:build1")
+        assert first.state
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        assert prepare("app:build2").original_id == first.id
+        assert prepare("app:build2", mode="evaluate").original_id is None
+        assert prepare("app:build2", init_image="setup:2").original_id is None
+
+    def test_enabling_cache_or_changing_ttl_reuses_a_short_form_job(self):
+        source = {"run": {"kind": "job", "container": {"image": "app:1"}}}
+        first = self._submit_cache_run(source)
+        self._prepare_cache_run(first)
+        Run.objects.filter(id=first.id).update(
+            status=V1Statuses.SUCCEEDED, finished_at=now(), outputs={"result": 42}
+        )
+        for cache in ({"enable": True}, {"enable": True, "ttl": 3600}):
+            run = self._submit_cache_run({**source, "cache": cache})
+            raw = run.raw_content
+            self._prepare_cache_run(run)
+            assert run.original_id == first.id
+            assert run.outputs == {"result": 42}
+            assert run.raw_content == raw
+
+    def test_restart_cache_uses_bound_dag_params(self):
+        inputs = [{"name": "count", "type": "int"}]
+        prep = {
+            "name": "prep",
+            "inputs": inputs,
+            "params": {"count": {"ref": "dag", "value": "inputs.count"}},
+            "run": {"kind": "job", "container": {"image": "app:1"}},
+        }
+        source = {
+            "inputs": inputs,
+            "params": {"count": 3},
+            "run": {"kind": "dag", "operations": [prep]},
+        }
+        dag = self._submit_cache_run(source)
+        self._prepare_cache_run(dag)
+        first = dag.pipeline_runs.get()
+        self._prepare_cache_run(first)
+        assert first.inputs == {"count": 3}
+        Run.objects.filter(id__in=[dag.id, first.id]).update(
+            status=V1Statuses.SUCCEEDED
+        )
+
+        restarted = self._submit_cache_run({"cache": {"disable": False}}, restart=dag)
+        self._prepare_cache_run(restarted)
+        child = restarted.pipeline_runs.get()
+        self._prepare_cache_run(child)
+        assert child.original_id == first.id
+
+        uploaded = self._submit_cache_run({**source, "cache": {"enable": True}})
+        Run.objects.filter(id=uploaded.id).update(
+            meta_info={META_UPLOAD_ARTIFACTS: "code"}
+        )
+        self._prepare_cache_run(uploaded)
+        child = uploaded.pipeline_runs.get()
+        self._prepare_cache_run(child)
+        assert child.original_id is None
+
+        prep["cache"] = {"enable": True}
+        for count in (3, 4):
+            source["params"]["count"] = count
+            submitted = self._submit_cache_run(source)
+            self._prepare_cache_run(submitted)
+            child = submitted.pipeline_runs.get()
+            self._prepare_cache_run(child)
+            assert child.original_id == (first.id if count == 3 else None)
+
+    def test_cache_io_excludes_the_parent_run_id(self):
+        def prepare(count):
+            prep = {
+                "name": "prep",
+                "cache": {"enable": True, "io": ["count"]},
+                "inputs": [{"name": "count", "type": "int"}],
+                "params": {
+                    "count": {"ref": "dag", "value": "inputs.count"},
+                    "run_id": {
+                        "ref": "dag",
+                        "value": "globals.uuid",
+                        "contextOnly": True,
+                    },
+                },
+                "run": {"kind": "job", "container": {"image": "app:1"}},
+            }
+            dag = self._submit_cache_run(
+                {
+                    "inputs": prep["inputs"],
+                    "params": {"count": count},
+                    "run": {"kind": "dag", "operations": [prep]},
+                }
+            )
+            self._prepare_cache_run(dag)
+            child = dag.pipeline_runs.get()
+            self._prepare_cache_run(child)
+            assert child.inputs["run_id"] == dag.uuid.hex
+            return child
+
+        first = prepare(3)
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        assert prepare(3).original_id == first.id
+        assert prepare(4).original_id is None
+
+    def test_restart_cache_reuses_only_successful_grid_trials(self):
+        sweep = self._submit_cache_run(
+            {
+                "inputs": [{"name": "count", "type": "int"}],
+                "matrix": {
+                    "kind": "grid",
+                    "params": {"count": {"kind": "choice", "value": [1, 2, 3, 4]}},
+                },
+                "run": {"kind": "job", "container": {"image": "app:1"}},
+            }
+        )
+        self._prepare_cache_run(sweep)
+        passed = {}
+        for trial in sweep.pipeline_runs.all():
+            self._prepare_cache_run(trial)
+            count = trial.inputs["count"]
+            if count <= 2:
+                passed[count] = trial.id
+                Run.objects.filter(id=trial.id).update(
+                    status=V1Statuses.SUCCEEDED, outputs={"result": count}
+                )
+            else:
+                Run.objects.filter(id=trial.id).update(status=V1Statuses.FAILED)
+        Run.objects.filter(id=sweep.id).update(status=V1Statuses.FAILED)
+
+        restarted = self._submit_cache_run({"cache": {"disable": False}}, restart=sweep)
+        self._prepare_cache_run(restarted)
+        assert restarted.pipeline_runs.count() == 4
+        for trial in restarted.pipeline_runs.all():
+            self._prepare_cache_run(trial)
+            count = trial.inputs["count"]
+            assert trial.original_id == passed.get(count)
+            if count <= 2:
+                assert trial.status == V1Statuses.SUCCEEDED
+                assert trial.outputs == {"result": count}
+            else:
+                assert trial.status == V1Statuses.COMPILED
+
+    def test_nested_dags_expand_and_respect_each_ops_cache(self):
+        def job(name, **kwargs):
+            return {
+                "name": name,
+                "run": {"kind": "job", "container": {"image": f"{name}:1"}},
+                **kwargs,
+            }
+
+        def dag(ops):
+            return {
+                "inputs": [{"name": "count", "type": "int"}],
+                "params": {"count": 3},
+                "run": {"kind": "dag", "operations": ops},
+            }
+
+        def prepare(root):
+            self._prepare_cache_run(root)
+            assert root.state
+            nested = root.pipeline_runs.get()
+            self._prepare_cache_run(nested)
+            assert nested.state and nested.original_id is None
+            children = {op.name: op for op in nested.pipeline_runs.all()}
+            for op in children.values():
+                self._prepare_cache_run(op)
+            return children
+
+        ops = [
+            job("prep"),
+            job("train", cache={"enable": True}),
+            job("report", cache={"enable": False}),
+        ]
+        source = dag([{"name": "nested", **dag(ops)}])
+        source["cache"] = {"enable": True}
+        first = self._submit_cache_run(source)
+        original = prepare(first)
+        first.controller_runs.update(status=V1Statuses.SUCCEEDED)
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+
+        # Without the restart's own check, only the expansion stops a whole-DAG hit.
+        same = prepare(self._submit_cache_run(source))
+        assert same["prep"].original_id == original["prep"].id
+        assert same["train"].original_id == original["train"].id
+        assert same["report"].original_id is None
+
+        restarted = self._submit_cache_run({"cache": {"disable": True}}, restart=first)
+        disabled = prepare(restarted)
+        assert disabled["prep"].original_id is None
+        assert disabled["train"].original_id == original["train"].id
+
+        ops[0]["run"]["container"]["image"] = "prep:2"
+        changed = prepare(self._submit_cache_run(source))
+        assert changed["prep"].original_id is None
+        assert changed["train"].original_id == original["train"].id
+
+    def test_calling_job_remains_cacheable_after_promotion(self):
+        source = {
+            "cache": {"enable": True},
+            "run": {"kind": "job", "container": {"image": "app:1"}},
+        }
+        first = self._submit_cache_run(source)
+        self._prepare_cache_run(first)
+        Run.objects.filter(id=first.id).update(
+            kind=V1RunKind.DAG, status=V1Statuses.SUCCEEDED
+        )
+        again = self._submit_cache_run(source)
+        Run.objects.filter(id=again.id).update(kind=V1RunKind.DAG)
+        self._prepare_cache_run(again)
+        assert again.original_id == first.id
+
+    def test_cache_reuses_function_calls_with_the_same_upload(self):
+        def caller():
+            owner = self._submit_cache_run(
+                {"run": {"kind": "job", "container": {"image": "caller:1"}}},
+                meta_info={META_UPLOAD_ARTIFACTS: "code"},
+            )
+            self._prepare_cache_run(owner)
+            Run.objects.filter(id=owner.id).update(status=V1Statuses.RUNNING)
+            return owner
+
+        def call(owner):
+            child = self._submit_cache_run(
+                {
+                    "cache": {"enable": True},
+                    "run": {"kind": "job", "container": {"image": "app:1"}},
+                },
+                pipeline=owner.uuid.hex,
+                upstream=owner.uuid.hex,
+            )
+            self._prepare_cache_run(child)
+            return child
+
+        owner = caller()
+        first = call(owner)
+        assert f"{owner.uuid.hex}/code" in first.content
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        assert call(owner).original_id == first.id
+        assert call(caller()).original_id is None
+
+    def test_resumed_ops_with_uploaded_code_skip_the_cache(self):
+        job = {
+            "cache": {"enable": True},
+            "run": {"kind": "job", "container": {"image": "app:1"}},
+        }
+        upload = {"meta_info": {META_UPLOAD_ARTIFACTS: "code"}}
+
+        def create_op(mount=None, **fields):
+            ops = [{"name": "op", **job}]
+            dag = self._submit_cache_run(
+                {"mount": mount, "run": {"kind": "dag", "operations": ops}}, **fields
+            )
+            self._prepare_cache_run(dag)
+            op = dag.pipeline_runs.get()
+            self._prepare_cache_run(op)
+            return op
+
+        def create_call():
+            owner = self._submit_cache_run(
+                {"run": {"kind": "job", "container": {"image": "caller:1"}}}
+            )
+            self._prepare_cache_run(owner)
+            Run.objects.filter(id=owner.id).update(status=V1Statuses.RUNNING)
+            call = self._submit_cache_run(
+                job,
+                pipeline=owner.uuid.hex,
+                upstream=owner.uuid.hex,
+                pending=V1RunPending.UPLOAD,
+                **upload,
+            )
+            self._prepare_cache_run(call)
+            return call
+
+        def resume(run):
+            Run.objects.filter(id=run.id).update(status=V1Statuses.FAILED, pending=None)
+            with patch("haupt.common.workers.send"):
+                response = self.client.post(f"{self.url}{run.uuid.hex}/resume/")
+            assert response.status_code == status.HTTP_201_CREATED, response.data
+            run.refresh_from_db()
+            self._prepare_cache_run(run)
+            return run
+
+        for name, create in (
+            ("inherited upload", lambda: create_op(**upload)),
+            ("inherited mount", lambda: create_op(mount=["src:src"])),
+            ("own upload", create_call),
+        ):
+            with self.subTest(name):
+                first = resume(create())
+                Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+                assert resume(create()).original_id is None
+
+        first = resume(create_op())
+        Run.objects.filter(id=first.id).update(status=V1Statuses.SUCCEEDED)
+        assert create_op().original_id == first.id
+
+    def test_schedule_cache_respects_the_run_window(self):
+        start_at = now() + timedelta(days=1)
+        for window in (
+            "fixed",
+            "tick-{{ globals.schedule_at }}",
+            "tick-{{ globals['schedule_at'] }}",
+        ):
+            with self.subTest(window=window):
+                schedule = self._submit_cache_run(
+                    {
+                        "schedule": {
+                            "kind": "cron",
+                            "cron": "0 0 * * *",
+                            "startAt": start_at.isoformat(),
+                            "maxRuns": 2,
+                        },
+                        "cache": {"enable": True},
+                        "run": {
+                            "kind": "job",
+                            "container": {
+                                "image": "app:1",
+                                "env": [{"name": "WINDOW", "value": window}],
+                            },
+                        },
+                    }
+                )
+                self._prepare_cache_run(schedule)
+                SchedulingManager.runs_start(run_id=schedule.id)
+                first = schedule.pipeline_runs.get()
+                self._prepare_cache_run(first)
+                Run.objects.filter(id=first.id).update(
+                    status=V1Statuses.SUCCEEDED, outputs={"result": 42}
+                )
+
+                SchedulingManager.runs_wakeup_schedule(schedule.id)
+                second = schedule.pipeline_runs.exclude(id=first.id).get()
+                self._prepare_cache_run(second)
+                assert first.schedule_at != second.schedule_at
+                if window == "fixed":
+                    assert second.original_id == first.id
+                    assert second.outputs == {"result": 42}
+                else:
+                    assert second.original_id is None
+                    assert second.status == V1Statuses.COMPILED
+                    before = CompiledOperationSpecification.read(first.content)
+                    after = CompiledOperationSpecification.read(second.content)
+                    assert before.run.container.env != after.run.container.env
 
     def test_shared_schedules_create_first_next_and_restarted_runs(self):
         start_at = (now() + timedelta(days=1)).replace(

@@ -1,3 +1,4 @@
+from copy import copy
 from datetime import datetime, timedelta
 from functools import reduce
 from operator import or_
@@ -57,7 +58,7 @@ from polyaxon._contexts import (
     sections as ctx_sections,
 )
 from polyaxon._env_vars.getters import get_versioned_entity_info
-from polyaxon._polyaxonfile import CompiledOperationSpecification
+from polyaxon._polyaxonfile import CompiledOperationSpecification, read_polyaxonfile
 from polyaxon._polyaxonfile.manager import (
     get_op_from_schedule,
     get_ops_from_suggestions,
@@ -828,7 +829,47 @@ class SchedulingResolver(resolver.BaseResolver):
     def _persist_agent(self) -> bool:
         return False
 
+    def _get_cache_component_state(self):
+        run = self.run
+        if not run.component_state or not run.has_workload:
+            return run.component_state
+        # `cache` isn't part of the work, and the inputs already count param values
+        source = read_polyaxonfile(run.raw_content)
+        component = source.component or source
+        component.cache = None
+        for param in (component.params or {}).values():
+            param.value = param.ref = None
+        return get_component_version_state(component)
+
+    def _should_skip_cache_for_upload(self) -> bool:
+        run = self.run
+        if run.pending == V1RunPending.UPLOAD:
+            return True
+        uploads = [(run, self.compiled_operation.mount)]
+        if run.pipeline_id:
+            # The key has an inherited upload's source run, from the `init` step
+            # that a resume doesn't add again
+            if not run.is_resume:
+                return False
+            uploads.append(self._get_code_source(run.pipeline))
+        return any(
+            mounts or META_UPLOAD_ARTIFACTS in (source.meta_info or {})
+            for source, mounts in uploads
+        )
+
     def resolve_state(self):
+        if self._should_skip_cache_for_upload():
+            self.run.state = None
+            return
+
+        containers = self.compiled_operation.run.get_all_containers()
+        built_image = self._get_meta_destination_image()
+        if built_image:
+            # Its default tag is new on every build
+            containers = [copy(c) for c in containers if c]
+            for container in containers:
+                if container.image == built_image:
+                    container.image = None
         self.run.state = get_run_state(
             cache=self.compiled_operation.cache,
             inputs=self.compiled_operation.inputs,
@@ -836,9 +877,9 @@ class SchedulingResolver(resolver.BaseResolver):
             contexts=self.compiled_operation.contexts,
             init=self.compiled_operation.run.get_all_init(),
             connections=self.compiled_operation.run.get_all_connections(),
-            containers=self.compiled_operation.run.get_all_containers(),
+            containers=containers,
             namespace=self.project.uuid,
-            component_state=self.run.component_state,
+            component_state=self._get_cache_component_state(),
         )
 
     def persist_state(self):
@@ -1520,9 +1561,9 @@ class SchedulingResolver(resolver.BaseResolver):
                 update_fields=["original_id", "cloning_kind", "updated_at", "pending"]
             )
             return False
-        # A matrix's state leaves out its values, a schedule's its timing: they
-        # always expand, their runs reuse results one by one
-        if run.is_matrix or run.is_schedule:
+        # Expand pipelines so each child checks its own inputs and cache policy.
+        # A job or service promoted to a DAG still runs its own workload.
+        if run.has_pipeline and not run.has_workload:
             return False
         # A run reuses results only when its spec enables the cache; a DAG's
         # or a matrix's `cache` passes down to its runs
