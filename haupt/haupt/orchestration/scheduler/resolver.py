@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
 from django.conf import settings
-from django.db.models import Count, Q, QuerySet
+from django.db.models import Count, Max, Q, QuerySet
 from django.utils.timezone import now
 
 from clipped._vendor.croniter import croniter
@@ -1050,29 +1050,34 @@ class SchedulingResolver(resolver.BaseResolver):
         cron = croniter(cron, last_start_at or start_at)
         return cron.get_next(datetime)
 
+    @staticmethod
+    def _get_schedule_since(run: BaseRun) -> Optional[datetime]:
+        for condition in reversed(run.status_conditions or []):
+            if condition.get("type") == V1Statuses.RESUMING:
+                return V1StatusCondition.get_last_update_time(
+                    condition.get("last_transition_time")
+                )
+        return run.created_at if run.is_clone else None
+
     @classmethod
     def _get_next(
-        cls, num_runs: int, run: BaseRun, compiled_operation: V1CompiledOperation
+        cls,
+        run: BaseRun,
+        compiled_operation: V1CompiledOperation,
+        last_start_at: Optional[datetime],
     ) -> datetime:
-        if compiled_operation.has_datetime_schedule:
-            return compiled_operation.schedule.start_at
-
         start_at = compiled_operation.schedule.start_at
-        if num_runs == 0 and start_at:
+        if compiled_operation.has_datetime_schedule:
             return start_at
 
-        start_at = compiled_operation.schedule.start_at or run.created_at
-        last_start_at = None
-        if num_runs > 0:
-            last_run = (
-                run.pipeline_runs.order_by("created_at")
-                .only("id", "schedule_at")
-                .last()
-            )
-            if last_run and last_run.schedule_at:
-                last_start_at = last_run.schedule_at
-            else:
-                last_start_at = now()
+        since = cls._get_schedule_since(run)
+        if not last_start_at and start_at and (not since or since <= start_at):
+            return start_at
+
+        start_at = start_at or run.created_at
+        # Skip slots missed while stopped, but catch up if the worker was late.
+        if since and (not last_start_at or since > last_start_at):
+            last_start_at = since
         if compiled_operation.has_interval_schedule:
             return cls._get_next_from_interval(
                 frequency=compiled_operation.schedule.frequency,
@@ -1098,7 +1103,19 @@ class SchedulingResolver(resolver.BaseResolver):
         run: BaseRun,
         compiled_operation: V1CompiledOperation,
     ) -> bool:
-        num_runs = run.pipeline_runs.count()
+        # Archived runs used their slot, runs cancelled by a schedule's stop didn't.
+        runs = Models.Run.all.filter(pipeline_id=run.id)
+        if run.is_resume:
+            stopped = runs.filter(
+                status=V1Statuses.STOPPED, started_at__isnull=True
+            ).only("status_conditions")
+            cancelled = [
+                child.id
+                for child in stopped
+                if child.get_last_condition().get("reason") == "PipelineStopping"
+            ]
+            runs = runs.exclude(id__in=cancelled)
+        used = runs.aggregate(count=Count("id"), last_start_at=Max("schedule_at"))
         success_condition = V1StatusCondition.get_condition(
             type=V1Statuses.SUCCEEDED,
             status="True",
@@ -1106,14 +1123,12 @@ class SchedulingResolver(resolver.BaseResolver):
             message="Schedule finished.",
         )
         if cls._is_schedule_done(
-            compiled_operation=compiled_operation, num_runs=num_runs
+            compiled_operation=compiled_operation, num_runs=used["count"]
         ):
             new_run_status(run=run, condition=success_condition)
             return False
 
-        start_at = cls._get_next(
-            num_runs=num_runs, run=run, compiled_operation=compiled_operation
-        )
+        start_at = cls._get_next(run, compiled_operation, used["last_start_at"])
         if (
             compiled_operation.schedule.end_at
             and start_at > compiled_operation.schedule.end_at
@@ -1450,10 +1465,9 @@ class SchedulingResolver(resolver.BaseResolver):
 
     def _apply_pipeline_contexts(self):
         if self.compiled_operation.schedule:
-            self._create_operation_schedule(
-                run=self.run, compiled_operation=self.compiled_operation
-            )
-        elif self.compiled_operation.matrix:
+            # `runs_start` creates its first run.
+            return self.compiled_operation
+        if self.compiled_operation.matrix:
             self._create_operation_matrix(
                 run=self.run, compiled_operation=self.compiled_operation
             )

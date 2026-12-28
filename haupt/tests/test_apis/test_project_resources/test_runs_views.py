@@ -3078,6 +3078,7 @@ class TestProjectRunsCreateViewV1(BaseTest):
             parent_compiled = CompiledOperationSpecification.read(run.content)
             assert parent_compiled.schedule.kind == "cron"
             assert parent_compiled.strict_params is True
+            SchedulingManager.runs_start(run_id=run.id)
             assert run.pipeline_runs.count() == 1
             first = run.pipeline_runs.get()
             assert first.schedule_at == start_at
@@ -3100,7 +3101,7 @@ class TestProjectRunsCreateViewV1(BaseTest):
             assert first_compiled.contexts[0].value == "hello"
 
             parent_content = run.content
-            SchedulingManager._start_schedule_based_on_run(first, depends_on_past=False)
+            SchedulingManager.runs_wakeup_schedule(run.id)
 
             run.refresh_from_db()
             assert run.content == parent_content
@@ -3621,6 +3622,7 @@ class TestProjectRunsCreateViewV1(BaseTest):
                 }
             )
         )
+        SchedulingManager.runs_start(run_id=schedule.id)
         # The agent puts its run on schedule before it compiles
         run = schedule.pipeline_runs.get()
         Run.objects.filter(id=run.id).update(status=V1Statuses.ON_SCHEDULE)

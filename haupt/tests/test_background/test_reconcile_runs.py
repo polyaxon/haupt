@@ -102,6 +102,12 @@ class TestReconcileRuns(BaseTest):
         self._age(pending, scheduled, unmanaged)
         assert self._reconcile() == []
 
+    def test_prepare_recovers_resuming_schedule_with_children(self):
+        schedule = self._run(kind=V1RunKind.SCHEDULE, status=V1Statuses.RESUMING)
+        self._run(pipeline=schedule, status=V1Statuses.STOPPED)
+        self._age(schedule)
+        assert self._reconcile() == [(PREPARE, schedule.id)]
+
     def test_prepare_skips_pipeline_with_children(self):
         dag = self._run(kind=V1RunKind.DAG)
         self._run(pipeline=dag)

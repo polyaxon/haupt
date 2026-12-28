@@ -1,6 +1,6 @@
 from typing import Optional
 
-from django.db.models import Count, Q
+from django.db.models import Exists, OuterRef, Q, Subquery
 
 from clipped.utils.tz import get_datetime_from_now
 from haupt.background.celeryp.tasks import SchedulerCeleryTasks
@@ -25,24 +25,21 @@ class CronsHeartbeatManager:
     @staticmethod
     def heartbeat_out_of_sync_schedules():
         last_date = get_datetime_from_now(days=0, minutes=2)
+        # Its latest run holds a schedule back until it finishes or is archived.
+        latest = Models.Run.all.filter(pipeline_id=OuterRef("pk")).order_by(
+            "-created_at", "-id"
+        )
+        holding = Models.Run.objects.filter(
+            ~Q(status__in=LifeCycle.DONE_VALUES) | Q(finished_at__gte=last_date),
+            id=OuterRef("latest_id"),
+        )
         distressed_schedules = (
             Models.Run.objects.filter(
                 status=V1Statuses.RUNNING,
                 kind=V1RunKind.SCHEDULE,
             )
-            .exclude(
-                pipeline_runs__finished_at__gte=last_date,
-            )
-            .annotate(
-                unfinished=Count(
-                    "pipeline_runs",
-                    filter=~Q(pipeline_runs__status__in=LifeCycle.DONE_VALUES),
-                    distinct=True,
-                ),
-            )
-            .filter(
-                unfinished=0,
-            )
+            .annotate(latest_id=Subquery(latest.values("id")[:1]))
+            .exclude(Exists(holding))
             .values_list("id", flat=True)
         )
         for _id in distressed_schedules:

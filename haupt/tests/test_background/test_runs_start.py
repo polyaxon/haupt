@@ -36,7 +36,7 @@ class TestRunsStart(BaseTest):
         assert manager_start.call_count == 1
 
     @mock.patch("haupt.common.workers.send")
-    @mock.patch.object(SchedulingManager, "_start_schedule_based_on_run")
+    @mock.patch.object(SchedulingManager, "_start_run_for_schedule")
     def test_start_replay_does_not_create_another_schedule_run(self, start_schedule, _):
         experiment = RunFactory(
             project=self.project,

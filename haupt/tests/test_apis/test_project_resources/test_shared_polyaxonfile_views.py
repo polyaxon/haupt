@@ -106,13 +106,12 @@ class TestSharedPolyaxonfileViews(BaseTest):
                 parent = CompiledOperationSpecification.read(parent_content)
                 assert parent.strict_params is True
                 assert parent.contexts[0].value == run.uuid.hex
+                SchedulingManager.runs_start(run_id=run.id)
                 assert run.pipeline_runs.count() == 1
                 first = run.pipeline_runs.get()
                 for index in range(2):
                     if index:
-                        SchedulingManager._start_schedule_based_on_run(
-                            first, depends_on_past=False
-                        )
+                        SchedulingManager.runs_wakeup_schedule(run.id)
                     assert run.pipeline_runs.count() == index + 1
                     child = run.pipeline_runs.order_by("schedule_at").last()
                     child_raw_content = child.raw_content
@@ -178,9 +177,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
                 assert compiled.schedule is None
                 assert compiled.run.container.args == [f"echo 3 {restarted.uuid.hex}"]
 
-                SchedulingManager._start_schedule_based_on_run(
-                    child, depends_on_past=False
-                )
+                SchedulingManager.runs_wakeup_schedule(run.id)
                 run.refresh_from_db()
                 assert run.status == V1Statuses.SUCCEEDED
                 assert run.pipeline_runs.count() == 2
@@ -240,13 +237,11 @@ class TestSharedPolyaxonfileViews(BaseTest):
         parent_content = run.content
         parent = CompiledOperationSpecification.read(parent_content)
         assert parent.matrix.kind == "grid"
+        SchedulingManager.runs_start(run_id=run.id)
         assert run.pipeline_runs.count() == 1
-        first = run.pipeline_runs.get()
         for index in range(2):
             if index:
-                SchedulingManager._start_schedule_based_on_run(
-                    first, depends_on_past=False
-                )
+                SchedulingManager.runs_wakeup_schedule(run.id)
             assert run.pipeline_runs.count() == index + 1
             occurrence = run.pipeline_runs.order_by("schedule_at").last()
             occurrence_raw = occurrence.raw_content
@@ -368,13 +363,11 @@ class TestSharedPolyaxonfileViews(BaseTest):
         run.refresh_from_db()
         assert run.status == V1Statuses.COMPILED, run.status_conditions
         parent_content = run.content
+        SchedulingManager.runs_start(run_id=run.id)
         assert run.pipeline_runs.count() == 1
-        first = run.pipeline_runs.get()
         for index in range(2):
             if index:
-                SchedulingManager._start_schedule_based_on_run(
-                    first, depends_on_past=False
-                )
+                SchedulingManager.runs_wakeup_schedule(run.id)
             assert run.pipeline_runs.count() == index + 1
             dag = run.pipeline_runs.order_by("schedule_at").last()
             dag_raw = dag.raw_content

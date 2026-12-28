@@ -4,6 +4,7 @@ import logging
 from operator import __or__ as OR
 from typing import Callable, Dict, List, Optional
 
+from django.db import transaction
 from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.utils.timezone import now
 from rest_framework.exceptions import ValidationError
@@ -682,25 +683,35 @@ class SchedulingManager:
         return run
 
     @classmethod
-    def _start_run_for_schedule(cls, pipeline: Models.Run, depends_on_past: bool):
-        if LifeCycle.is_done(pipeline.status):
+    @transaction.atomic
+    def _start_run_for_schedule(cls, pipeline_id: int):
+        # A start, a completion, a heartbeat or a replay can race each other.
+        pipeline = (
+            Models.Run.objects.select_for_update(of=("self",))
+            .select_related(*cls.DEFAULT_PREFETCH)
+            .filter(id=pipeline_id, status=V1Statuses.RUNNING)
+            .first()
+        )
+        if not pipeline:
             return
-        compiled_operation = V1CompiledOperation.read(
-            pipeline.content
-        )  # TODO: Use construct
-        if compiled_operation.schedule.depends_on_past:
-            dependence_cond = depends_on_past is True
-        else:
-            dependence_cond = depends_on_past is False
-        if dependence_cond:
-            cls.RESOLVER._create_operation_schedule(
-                run=pipeline, compiled_operation=compiled_operation
-            )
 
-    @classmethod
-    def _start_schedule_based_on_run(cls, run: Models.Run, depends_on_past: bool):
-        return cls._start_run_for_schedule(
-            pipeline=run.pipeline, depends_on_past=depends_on_past
+        # Only live runs hold the schedule back.
+        # Archived ones still count toward maxRuns.
+        last = (
+            Models.Run.objects.filter(pipeline_id=pipeline.id)
+            .order_by("created_at", "id")
+            .only("status", "pending")
+            .last()
+        )
+        unfinished = last is not None and not LifeCycle.is_done(last.status)
+        if unfinished and (last.pending or LifeCycle.is_compilable(last.status)):
+            return
+
+        compiled_operation = V1CompiledOperation.read(pipeline.content)
+        if unfinished and compiled_operation.schedule.depends_on_past:
+            return
+        cls.RESOLVER._create_operation_schedule(
+            run=pipeline, compiled_operation=compiled_operation
         )
 
     @classmethod
@@ -946,16 +957,6 @@ class SchedulingManager:
             )
             return
 
-        if run.is_schedule:
-            condition = V1StatusCondition.get_condition(
-                type=V1Statuses.RUNNING,
-                status="True",
-                reason="SchedulerStart",
-                message="Schedule is running",
-            )
-            new_run_status(run=run, condition=condition)
-            return None
-
         if not LifeCycle.is_compiled(run.status):
             _logger.info(
                 "Run `%s` cannot transition from `%s` to `%s`.",
@@ -965,9 +966,31 @@ class SchedulingManager:
             )
             return None
 
+        if run.is_schedule:
+            condition = V1StatusCondition.get_condition(
+                type=V1Statuses.RUNNING,
+                status="True",
+                reason="SchedulerStart",
+                message="Schedule is running",
+            )
+            new_run_status(run=run, condition=condition)
+            try:
+                cls._start_run_for_schedule(run.id)
+            except (PolyaxonException, ValueError, ValidationError) as e:
+                condition = V1StatusCondition.get_condition(
+                    type=V1Statuses.FAILED,
+                    status="True",
+                    reason="SchedulerStart",
+                    message=f"Failed to create the next run.\n{e}",
+                )
+                new_run_status(run=run, condition=condition)
+            except Exception as e:
+                cls._capture_exception(e)  # The heartbeat tries again
+            return None
+
         # After the compiled check, so a replay does not create another schedule run
         if run.schedule_at:
-            cls._start_schedule_based_on_run(run, depends_on_past=False)
+            cls._start_run_for_schedule(run.pipeline_id)
 
         # Queue the independent or schedule runs immediately
         start_immediately = bool(not run.pipeline_id or run.schedule_at)
@@ -1386,7 +1409,7 @@ class SchedulingManager:
             return
 
         if run.schedule_at:
-            cls._start_schedule_based_on_run(run=run, depends_on_past=True)
+            cls.runs_wakeup_schedule(run.pipeline_id)
             return
 
         if run.has_tuner_runtime:
@@ -1415,15 +1438,7 @@ class SchedulingManager:
 
     @classmethod
     def runs_wakeup_schedule(cls, run_id: int, run: Optional[Models.Run] = None):
-        run = cls.get_run(
-            run_id=run_id,
-            run=run,
-            prefetch=cls.DEFAULT_PREFETCH,
-        )
-        if not run:
-            return
-
-        cls._start_run_for_schedule(pipeline=run, depends_on_past=True)
+        cls._reconcile_call(cls._start_run_for_schedule, run_id)
 
     @classmethod
     def runs_check_early_stopping(cls, run_id: int, run: Optional[Models.Run] = None):
@@ -1577,6 +1592,8 @@ class SchedulingManager:
 
     @staticmethod
     def _has_interrupted_children(run: Models.Run) -> bool:
+        if run.is_schedule:
+            return False
         # Interrupted while creating its children, preparing again duplicates them
         if run.has_pipeline and run.has_children and not run.has_workload:
             _logger.warning(
