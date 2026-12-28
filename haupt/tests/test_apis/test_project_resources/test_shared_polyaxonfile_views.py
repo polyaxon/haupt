@@ -192,6 +192,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
             "kind": "component",
             "strictParams": True,
             "isApproved": True,
+            "allowFailure": True,
             "cache": {"disable": True},
             "inputs": [{"name": "count", "type": "int"}],
             "params": {
@@ -237,6 +238,8 @@ class TestSharedPolyaxonfileViews(BaseTest):
         parent_content = run.content
         parent = CompiledOperationSpecification.read(parent_content)
         assert parent.matrix.kind == "grid"
+        assert run.meta_info["allow_failure"] is True
+        assert "allowFailure" not in orjson_loads(parent_content)
         SchedulingManager.runs_start(run_id=run.id)
         assert run.pipeline_runs.count() == 1
         for index in range(2):
@@ -246,6 +249,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
             occurrence = run.pipeline_runs.order_by("schedule_at").last()
             occurrence_raw = occurrence.raw_content
             assert occurrence.kind == V1RunKind.MATRIX
+            assert occurrence.meta_info["allow_failure"] is True
             assert occurrence.schedule_at == start_at + timedelta(days=index)
             assert occurrence.component_state == run.component_state
             source = read_polyaxonfile(occurrence_raw)
@@ -273,6 +277,8 @@ class TestSharedPolyaxonfileViews(BaseTest):
             for job in jobs:
                 count = job.inputs["count"]
                 job_source = read_polyaxonfile(job.raw_content)
+                assert job.meta_info["allow_failure"] is True
+                assert job_source.component.allow_failure is None
                 assert job.kind == V1RunKind.JOB
                 assert job_source.schedule is None
                 assert job_source.matrix is None
@@ -1060,6 +1066,66 @@ class TestSharedPolyaxonfileViews(BaseTest):
                 assert container["resources"]["requests"]["nvidia.com/gpu"] == 1
                 assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
 
+    def test_allowed_failure_starts_both_branches_but_missing_output_fails(self):
+        job = {"kind": "job", "container": {"image": "busybox"}}
+        source = {
+            "cache": {"disable": True},
+            "run": {
+                "kind": "dag",
+                "operations": [
+                    {
+                        "name": "train",
+                        "allowFailure": True,
+                        "outputs": [{"name": "score", "type": "int"}],
+                        "run": job,
+                    },
+                    {"name": "deploy", "dependencies": ["train"], "run": job},
+                    {
+                        "name": "fallback",
+                        "dependencies": ["train"],
+                        "trigger": "one_failed",
+                        "run": job,
+                    },
+                    {
+                        "name": "report",
+                        "inputs": [{"name": "score", "type": "int"}],
+                        "params": {
+                            "score": {"ref": "ops.train", "value": "outputs.score"}
+                        },
+                        "run": job,
+                    },
+                ],
+            },
+        }
+        response = self.client.post(self.url, {"content": orjson_dumps(source)})
+        assert response.status_code == status.HTTP_201_CREATED, response.data
+        dag = Run.objects.get(uuid=response.data["uuid"])
+
+        def dispatch(task_name, kwargs=None, **_):
+            if task_name == SchedulerCeleryTasks.RUNS_PREPARE:
+                SchedulingManager.runs_prepare(**kwargs, start=False)
+
+        with (
+            patch.object(polyaxon_settings, "AGENT_CONFIG", self.agent_config),
+            patch("haupt.common.workers.send", dispatch),
+        ):
+            SchedulingManager.runs_prepare(run_id=dag.id, start=False)
+            train = dag.pipeline_runs.get(name="train")
+            SchedulingManager.runs_prepare(run_id=train.id, start=False)
+            train.refresh_from_db()
+            assert train.status == V1Statuses.COMPILED, train.status_conditions
+            assert "allowFailure" not in orjson_loads(train.content)
+            train.status = V1Statuses.FAILED
+            train.save(update_fields=["status"])
+            SchedulingManager.runs_notify_done(run_id=train.id)
+
+        children = {child.name: child for child in dag.pipeline_runs.all()}
+        assert children["deploy"].status == V1Statuses.COMPILED
+        assert children["fallback"].status == V1Statuses.COMPILED
+        report = children["report"]
+        assert report.status == V1Statuses.FAILED
+        assert "Failed to compile" in report.get_last_condition()["message"]
+
     def test_shared_dag_downstream_trigger_conditions_and_skip_policy(self):
         for upstream_status in (
             V1Statuses.SUCCEEDED,
@@ -1396,6 +1462,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
                     {
                         "kind": "operation",
                         "name": "search-template",
+                        "allowFailure": True,
                         "inputs": [{"name": "seed", "type": "int"}],
                         "params": {"message": "hello"},
                         "matrix": {
@@ -1408,7 +1475,18 @@ class TestSharedPolyaxonfileViews(BaseTest):
                 "operations": [
                     {"name": "search", "dagRef": "search-template"},
                     {
+                        "name": "required",
+                        "dagRef": "search-template",
+                        "allowFailure": False,
+                    },
+                    {
+                        "name": "optional",
+                        "dagRef": "search-template",
+                        "allowFailure": True,
+                    },
+                    {
                         "name": "nested",
+                        "allowFailure": True,
                         "inputs": [{"name": "count", "type": "int"}],
                         "params": {"count": 9},
                         "run": {
@@ -1444,8 +1522,18 @@ class TestSharedPolyaxonfileViews(BaseTest):
         run.refresh_from_db()
         assert run.status == V1Statuses.COMPILED, run.status_conditions
         children = {child.name: child for child in run.pipeline_runs.all()}
-        assert set(children) == {"search", "nested"}
+        assert set(children) == {"search", "required", "optional", "nested"}
+        for name, expected in (("required", None), ("optional", True)):
+            sweep = children[name]
+            with patch.object(polyaxon_settings, "AGENT_CONFIG", self.agent_config):
+                SchedulingManager.runs_prepare(run_id=sweep.id, start=False)
+            trials = list(sweep.pipeline_runs.all())
+            assert len(trials) == 2
+            for child in [sweep, *trials]:
+                assert child.meta_info.get("allow_failure") is expected
+
         search = children["search"]
+        assert "allow_failure" not in search.meta_info
         assert search.is_matrix
         assert search.params == {"message": {"value": "hello"}}
         search_compiled = CompiledOperationSpecification.read(search.content)
@@ -1463,6 +1551,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
             assert child.is_job
             assert child.pipeline_id == search.id
             assert child.controller_id == run.id
+            assert "allow_failure" not in child.meta_info
             assert child.inputs == {"seed": seed, "message": "hello"}
             child_source = read_polyaxonfile(child.raw_content)
             assert child_source.dag_ref == "search-template"
@@ -1481,6 +1570,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
 
         nested = children["nested"]
         assert nested.is_dag
+        assert nested.meta_info["allow_failure"] is True
         nested_source = read_polyaxonfile(nested.raw_content)
         assert nested_source.run.operations[0].params["count"].ref == "dag"
 
@@ -1491,6 +1581,7 @@ class TestSharedPolyaxonfileViews(BaseTest):
         assert nested.status == V1Statuses.COMPILED, nested.status_conditions
         leaf = nested.pipeline_runs.get()
         assert leaf.name == "leaf"
+        assert "allow_failure" not in leaf.meta_info
         assert leaf.controller_id == run.id
         assert leaf.pipeline_id == nested.id
         assert read_polyaxonfile(leaf.raw_content).kind == "component"

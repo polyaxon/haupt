@@ -24,6 +24,7 @@ from haupt.db.managers.live_state import (
     delete_in_progress_run,
 )
 from haupt.db.managers.runs import (
+    ALLOWED_FAILURE,
     base_approve_run,
     get_failed_stopped_and_all_runs,
     get_stopping_pipelines_with_no_runs,
@@ -376,9 +377,12 @@ class SchedulingManager:
         if not early_stopping:
             return False
         percent = min([es.percent for es in early_stopping if es.percent])
-        failed_count = run.controller_runs.filter(
+        failures = run.controller_runs.filter(
             status__in={V1Statuses.FAILED, V1Statuses.UPSTREAM_FAILED}
-        ).count()
+        )
+        if run.is_dag:
+            failures = failures.exclude(ALLOWED_FAILURE)
+        failed_count = failures.count()
         if failed_count == 0:
             return False
         return failed_count / run.controller_runs.count() >= (percent / 100)
@@ -518,7 +522,7 @@ class SchedulingManager:
     ) -> bool:
         return (
             not cls._get_upstream_runs(run=run, pipeline_run_id=pipeline_run_id)
-            .exclude(status=V1Statuses.SUCCEEDED)
+            .exclude(Q(status=V1Statuses.SUCCEEDED) | ALLOWED_FAILURE)
             .exists()
         )
 
@@ -552,7 +556,11 @@ class SchedulingManager:
         # Check for unfinished upstreams first so a late match cannot be missed.
         all_done = cls._is_upstream_all_done(run=run)
         if op_spec.trigger == V1TriggerPolicy.ONE_SUCCEEDED:
-            matched = cls._is_upstream_one_succeeded(run=run)
+            matched = cls._is_upstream_one_succeeded(run=run) or (
+                # An allowed failure only counts once no upstream can still succeed
+                all_done
+                and cls._get_upstream_runs(run=run).filter(ALLOWED_FAILURE).exists()
+            )
             return matched or all_done, matched
         if op_spec.trigger == V1TriggerPolicy.ONE_FAILED:
             matched = cls._is_upstream_one_failed(run=run)
@@ -1499,30 +1507,35 @@ class SchedulingManager:
                 )
             else:
                 runs_count = get_failed_stopped_and_all_runs(run.id)
-                failed_count = runs_count.get("failed", 0)
-                stopped_count = runs_count.get("stopped", 0)
-                all_count = runs_count.get("all", 0)
-                if failed_count > 0:
+                flagged = runs_count["flagged"]
+                failed = runs_count["failed"] - flagged
+                stopped = runs_count["stopped"]
+                if stopped and stopped == runs_count["all"] - flagged:
+                    condition = V1StatusCondition.get_condition(
+                        type=V1Statuses.STOPPED,
+                        status="True",
+                        reason=reason,
+                        message="All remaining operations were stopped."
+                        if flagged
+                        else "All operations in this pipeline were stopped.",
+                    )
+                elif failed or (flagged and not runs_count["succeeded"]):
                     condition = V1StatusCondition.get_condition(
                         type=V1Statuses.FAILED,
                         status="True",
                         reason=reason,
                         message="Pipeline has failed, some operations did not finish successfully.\n"
-                        "Number of failed operations: {}".format(runs_count["failed"]),
-                    )
-                elif stopped_count > 0 and stopped_count == all_count:
-                    condition = V1StatusCondition.get_condition(
-                        type=V1Statuses.STOPPED,
-                        status="True",
-                        reason=reason,
-                        message="All operations in this pipeline were stopped.",
+                        f"Number of failed operations: {failed or flagged}",
                     )
                 else:
+                    message = "Pipeline has succeeded."
+                    if flagged:
+                        message += f"\nNumber of allowed failures: {flagged}"
                     condition = V1StatusCondition.get_condition(
                         type=V1Statuses.SUCCEEDED,
                         status="True",
                         reason=reason,
-                        message="Pipeline has succeeded.",
+                        message=message,
                     )
             new_run_status(run=run, condition=condition)
         elif cls._should_early_stop(run):

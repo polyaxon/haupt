@@ -17,6 +17,7 @@ from haupt.db.managers.runs import PIPELINE_KIND_FLAGS
 from haupt.db.managers.statuses import new_run_status
 from polyaxon._compiler.contexts import resolve_globals_contexts
 from polyaxon._constants.metadata import (
+    META_ALLOW_FAILURE,
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
     META_HAS_HOOKS,
@@ -235,6 +236,10 @@ class OperationsService(Service):
         **kwargs,
     ) -> Tuple[str, str, Dict]:
         meta_info = meta_info or {}
+        if compiled_operation.allow_failure:
+            meta_info[META_ALLOW_FAILURE] = True
+        else:
+            meta_info.pop(META_ALLOW_FAILURE, None)
         if compiled_operation.hooks:
             meta_info[META_HAS_HOOKS] = True
         if compiled_operation.schedule:

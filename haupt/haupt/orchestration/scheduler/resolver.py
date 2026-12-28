@@ -34,6 +34,7 @@ from polyaxon._compiler import resolver
 from polyaxon._compiler.lineage import collect_lineage_artifacts_path
 from polyaxon._constants.globals import LOCAL_UPLOAD_ROOT
 from polyaxon._constants.metadata import (
+    META_ALLOW_FAILURE,
     META_CONCURRENCY,
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
@@ -1140,6 +1141,8 @@ class SchedulingResolver(resolver.BaseResolver):
             content=run.raw_content,
             compiled_operation=compiled_operation,
         )
+        if (run.meta_info or {}).get(META_ALLOW_FAILURE) is True:
+            op_spec.allow_failure = True
         schedule_run = operations.init_run(
             project_id=run.project_id,
             user_id=run.user_id,
@@ -1328,6 +1331,7 @@ class SchedulingResolver(resolver.BaseResolver):
 
         # Without a matrix, children keep the parent's name
         name_suffix = getattr(compiled_operation.matrix, "name_suffix", "")
+        allow_failure = (run.meta_info or {}).get(META_ALLOW_FAILURE) is True
         project = run.project
         username = cls._get_username(run)
         date_now = now()
@@ -1365,6 +1369,8 @@ class SchedulingResolver(resolver.BaseResolver):
             # Add milliseconds based on position to preserve order
             op_run.created_at = date_now + timedelta(milliseconds=index)
             op_run.updated_at = date_now + timedelta(milliseconds=index)
+            if allow_failure:
+                op_run.meta_info[META_ALLOW_FAILURE] = True
             cls._set_pipeline_run_pending_logic(current_run=op_run, parent_run=run)
             yield op_run
 

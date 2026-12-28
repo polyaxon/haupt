@@ -153,6 +153,38 @@ class TestScheduleRuns(BaseTest):
                 self._set_status(child)
                 assert self._next(restarted) is None
 
+    def test_restarting_a_scheduled_sweep_keeps_allowed_failures(self):
+        self._set_agent()
+        schedule = operations.init_and_save_run(
+            project_id=self.project.id,
+            user_id=self.user.id,
+            op_spec={
+                "schedule": {"kind": "datetime", "startAt": self.start.isoformat()},
+                "allowFailure": True,
+                "inputs": [{"name": "seed", "type": "int"}],
+                "matrix": {
+                    "kind": "grid",
+                    "params": {"seed": {"kind": "choice", "value": [1, 2]}},
+                },
+                "run": {"kind": "job", "container": {"image": "busybox"}},
+            },
+        )
+        self._start(schedule)
+        occurrence = schedule.pipeline_runs.get()
+
+        def finish_sweep(sweep):
+            SchedulingManager.runs_prepare(sweep.id, start=False)
+            first, second = sweep.pipeline_runs.all()
+            self._set_status(first, V1Statuses.FAILED)
+            self._set_status(second, V1Statuses.SUCCEEDED)
+            SchedulingManager.runs_check_pipeline(sweep.id)
+            sweep.refresh_from_db()
+            assert sweep.status == V1Statuses.SUCCEEDED, sweep.status_conditions
+
+        finish_sweep(occurrence)
+        finish_sweep(operations.restart_run(run=occurrence))
+        finish_sweep(operations.copy_run(run=occurrence))
+
     def test_resume_on_friday_keeps_mondays_run(self):
         run = self._schedule(kind="cron", cron="0 10 * * 1")
         self._set_status(self._next(run))

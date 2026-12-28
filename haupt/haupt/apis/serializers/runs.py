@@ -20,7 +20,7 @@ from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
 from haupt.db.managers.runs import PIPELINE_KIND_FLAGS, create_run
 from haupt.orchestration import operations
-from polyaxon._constants.metadata import META_CONCURRENCY
+from polyaxon._constants.metadata import META_ALLOW_FAILURE, META_CONCURRENCY
 from polyaxon.exceptions import PolyaxonException
 from polyaxon.schemas import (
     LifeCycle,
@@ -296,16 +296,6 @@ class RunDetailSerializer(
         validated_data["inputs"] = inputs
         return validated_data
 
-    def validated_meta(self, validated_data, meta_info):
-        new_meta_info = validated_data.get("meta_info")
-        if not validated_data.get("merge") or not meta_info or not new_meta_info:
-            # This is the default behavior
-            return validated_data
-
-        meta_info.update(new_meta_info)
-        validated_data["meta_info"] = meta_info
-        return validated_data
-
     def validated_outputs(self, validated_data, outputs):
         new_outputs = validated_data.get("outputs")
         if not validated_data.get("merge") or not outputs or not new_outputs:
@@ -342,6 +332,12 @@ class RunDetailSerializer(
                 for flag in PIPELINE_KIND_FLAGS.values():
                     if flag in meta:
                         incoming[flag] = meta[flag]
+            if validated_data.get("merge") and incoming:
+                incoming = meta | incoming
+            if META_ALLOW_FAILURE in meta:
+                incoming[META_ALLOW_FAILURE] = meta[META_ALLOW_FAILURE]
+            else:
+                incoming.pop(META_ALLOW_FAILURE, None)
             validated_data["meta_info"] = incoming
         validated_data = self.validated_tags(
             validated_data=validated_data, tags=instance.tags
@@ -351,9 +347,6 @@ class RunDetailSerializer(
         )
         validated_data = self.validated_inputs(
             validated_data=validated_data, inputs=instance.inputs
-        )
-        validated_data = self.validated_meta(
-            validated_data=validated_data, meta_info=instance.meta_info
         )
 
         # A tracking write can race with the first call changing the run's kind.

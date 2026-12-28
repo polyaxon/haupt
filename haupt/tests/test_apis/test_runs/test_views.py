@@ -255,6 +255,23 @@ class TestRunDetailViewV1(BaseTestRunApi):
         new_object = self.model_class.objects.get(id=self.object.id)
         assert new_object.outputs == {"foo_new": "bar_new", "foo": "bar", "loss": 0.001}
 
+    def test_tracking_cannot_change_allow_failure(self):
+        for policy, value in (({}, True), ({"allow_failure": True}, False)):
+            with self.subTest(policy=policy):
+                self.object.meta_info = {"old": 1, **policy}
+                self.object.save(update_fields=["meta_info"])
+                for data, expected in (
+                    (
+                        {"merge": True, "meta_info": {"allow_failure": value}},
+                        {"old": 1},
+                    ),
+                    ({"meta_info": {"new": 2}}, {"new": 2}),
+                ):
+                    resp = self.client.patch(self.url, data=data)
+                    assert resp.status_code == status.HTTP_200_OK
+                    self.object.refresh_from_db()
+                    assert self.object.meta_info == {**expected, **policy}
+
     def test_patch_meta_info_of_an_archived_run(self):
         self.object.archive()
         resp = self.client.patch(self.url, data={"meta_info": {"foo": "bar"}})

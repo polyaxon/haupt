@@ -34,6 +34,13 @@ PIPELINE_KIND_FLAGS = {
     V1RunKind.SCHEDULE: META_HAS_SCHEDULES,
 }
 
+# Without the key check, exclude() also drops failures missing the JSON key.
+ALLOWED_FAILURE = Q(
+    status=V1Statuses.FAILED,
+    meta_info__allow_failure__isnull=False,
+    meta_info__allow_failure=True,
+)
+
 
 def add_run_contributors(
     run: Models.Run,
@@ -205,6 +212,12 @@ def get_failed_stopped_and_all_runs(run_id: int, controller: bool = False):
         failed=Count(
             "id",
             filter=Q(status=V1Statuses.FAILED),
+            distinct=True,
+        ),
+        flagged=Count("id", filter=ALLOWED_FAILURE, distinct=True),
+        succeeded=Count(
+            "id",
+            filter=Q(status=V1Statuses.SUCCEEDED) & ~Q(runtime=V1RunKind.TUNER),
             distinct=True,
         ),
         stopped=Count(
