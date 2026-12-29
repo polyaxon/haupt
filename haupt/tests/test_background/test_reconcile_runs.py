@@ -108,10 +108,10 @@ class TestReconcileRuns(BaseTest):
         self._age(schedule)
         assert self._reconcile() == [(PREPARE, schedule.id)]
 
-    def test_prepare_skips_pipeline_with_children(self):
-        dag = self._run(kind=V1RunKind.DAG)
-        self._run(pipeline=dag)
-        self._age(dag)
+    def test_prepare_skips_tuning_sweep_with_children(self):
+        bayes = self._run(kind=V1RunKind.MATRIX, runtime=V1MatrixKind.BAYES)
+        self._run(pipeline=bayes)
+        self._age(bayes)
         with self.assertLogs("polyaxon.scheduler", level="WARNING"):
             assert self._reconcile() == []
 
@@ -146,10 +146,12 @@ class TestReconcileRuns(BaseTest):
         assert trigger.call_args[1] == {"is_skipped": True}
 
     @patch.object(SchedulingManager, "_trigger_downstream")
-    def test_trigger_skips_dependent_pipeline_with_children(self, trigger):
+    def test_trigger_skips_dependent_tuning_sweep_with_children(self, trigger):
         dag = self._run(kind=V1RunKind.DAG, status=V1Statuses.RUNNING)
         upstream = self._run(pipeline=dag, status=V1Statuses.SUCCEEDED)
-        nested = self._run(pipeline=dag, kind=V1RunKind.DAG)
+        nested = self._run(
+            pipeline=dag, kind=V1RunKind.MATRIX, runtime=V1MatrixKind.BAYES
+        )
         nested_child = self._run(pipeline=nested)
         self._dag_edge(upstream, nested)
         self._age(dag, upstream, nested, nested_child)

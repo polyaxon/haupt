@@ -23,7 +23,7 @@ from polyaxon._polyaxonfile import CompiledOperationSpecification
 from polyaxon._polyaxonfile.specs import read_polyaxonfile
 from polyaxon._schemas.agent import AgentConfig
 from polyaxon.api import API_V1
-from polyaxon.schemas import V1RunKind, V1RunPending, V1Statuses
+from polyaxon.schemas import V1CloningKind, V1RunKind, V1RunPending, V1Statuses
 from tests.base.case import BaseTest
 
 
@@ -58,6 +58,142 @@ class TestSharedPolyaxonfileViews(BaseTest):
         assert run.status in (V1Statuses.COMPILED, V1Statuses.SUCCEEDED), (
             run.status_conditions
         )
+
+    def test_restart_from_op_uses_the_new_dag(self):
+        job = {"kind": "job", "container": {"image": "app"}}
+        prep = {"name": "prep", "run": job}
+        train = {"name": "train", "dependencies": ["prep"], "run": job}
+        source = {"run": {"kind": "dag", "operations": [prep, train]}}
+        dag = self._submit_cache_run(source)
+        self._prepare_cache_run(dag)
+        dag.pipeline_runs.update(status=V1Statuses.SUCCEEDED)
+
+        dag.pipeline_runs.filter(name="prep").update(name="renamed")
+        from_op = {"from_op": "train"}
+        new = self._submit_cache_run({}, restart=dag, meta_info=from_op)
+        self._prepare_cache_run(new)
+        assert new.pipeline_runs.get(name="prep").original_id == (
+            dag.pipeline_runs.get(name="renamed").id
+        )
+        assert new.pipeline_runs.get(name="train").status == V1Statuses.CREATED
+
+        # A new upstream means prep has to run again too.
+        source["run"]["operations"].insert(0, {"name": "fetch", "run": job})
+        prep["dependencies"] = ["fetch"]
+        new = self._submit_cache_run(
+            source, restart=dag, meta_info={**from_op, "recompile": True}
+        )
+        self._prepare_cache_run(new)
+        assert new.pipeline_runs.filter(status=V1Statuses.CREATED).count() == 3
+
+    def test_restart_from_op_rejects_invalid_targets(self):
+        job = {"kind": "job", "container": {"image": "app"}}
+        source = {"run": {"kind": "dag", "operations": [{"name": "train", "run": job}]}}
+        dag = self._submit_cache_run(source)
+        sweep = self._submit_cache_run(
+            {
+                **source,
+                "inputs": [{"name": "n", "type": "int"}],
+                "matrix": {"kind": "mapping", "values": [{"n": 1}]},
+            }
+        )
+        schedule = self._submit_cache_run(
+            {**source, "schedule": {"kind": "cron", "cron": "0 0 * * *"}}
+        )
+        for run, action, name in (
+            (dag, "restart", "missing"),
+            (dag, "copy", "train"),
+            (self._submit_cache_run({"run": job}), "restart", "train"),
+            (sweep, "restart", "train"),
+            (schedule, "restart", "train"),
+        ):
+            with self.subTest(kind=run.kind, action=action, name=name):
+                url = f"{self.url}{run.uuid.hex}/{action}/"
+                response = self.client.post(url, {"meta_info": {"from_op": name}})
+                assert response.status_code == status.HTTP_400_BAD_REQUEST
+                assert not Run.objects.filter(original=run).exists()
+
+        # A job promoted to a function pipeline also has kind dag.
+        Run.objects.filter(id=dag.id).update(runtime=V1RunKind.JOB)
+        url = f"{self.url}{dag.uuid.hex}/restart/"
+        response = self.client.post(url, {"meta_info": {"from_op": "train"}})
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_cache_hit_without_its_original_cannot_be_cloned(self):
+        job = {"kind": "job", "container": {"image": "app"}}
+        hit = self._submit_cache_run({"run": job})
+        Run.objects.filter(id=hit.id).update(cloning_kind=V1CloningKind.CACHE)
+        for action in ("restart", "copy"):
+            with self.subTest(action=action):
+                url = f"{self.url}{hit.uuid.hex}/{action}/"
+                response = self.client.post(url, {})
+                assert response.status_code == status.HTTP_400_BAD_REQUEST
+                assert "original run was deleted" in str(response.data)
+
+    def test_pipeline_resume_rejects_overrides_and_empty_resumes(self):
+        job = {"kind": "job", "container": {"image": "app"}}
+        for source in (
+            {"run": {"kind": "dag", "operations": [{"name": "train", "run": job}]}},
+            {
+                "inputs": [{"name": "n", "type": "int"}],
+                "matrix": {"kind": "mapping", "values": [{"n": 1}]},
+                "run": job,
+            },
+        ):
+            with self.subTest(source=source):
+                pipeline = self._submit_cache_run(source)
+                self._prepare_cache_run(pipeline)
+                pipeline.pipeline_runs.update(status=V1Statuses.SUCCEEDED)
+                Run.objects.filter(id=pipeline.id).update(status=V1Statuses.SUCCEEDED)
+                url = f"{self.url}{pipeline.uuid.hex}/resume/"
+                response = self.client.post(url, {"content": orjson_dumps(source)})
+                assert response.status_code == status.HTTP_400_BAD_REQUEST
+                assert "restart -f" in str(response.data)
+                response = self.client.post(url)
+                assert response.status_code == status.HTTP_400_BAD_REQUEST
+                assert "Nothing to resume" in str(response.data)
+
+    @patch("haupt.common.workers.send")
+    def test_resume_rechecks_a_cached_op_after_an_individual_retry(self, _):
+        cached = {
+            "cache": {"enable": True},
+            "component": {"run": {"kind": "job", "container": {"image": "deploy:1"}}},
+        }
+        original = self._submit_cache_run(cached)
+        self._prepare_cache_run(original)
+        Run.objects.filter(pk=original.id).update(status=V1Statuses.SUCCEEDED)
+        ops = [
+            {
+                "name": "train",
+                "run": {"kind": "job", "container": {"image": "train:1"}},
+            },
+            {"name": "deploy", "dependencies": ["train"], **cached},
+        ]
+        dag = self._submit_cache_run({"run": {"kind": "dag", "operations": ops}})
+        self._prepare_cache_run(dag)
+        train = dag.pipeline_runs.get(name="train")
+        deploy = dag.pipeline_runs.get(name="deploy")
+        Run.objects.filter(pk=train.id).update(status=V1Statuses.SUCCEEDED)
+        self._prepare_cache_run(deploy)
+        assert deploy.original_id == original.id
+        Run.objects.filter(pk=dag.id).update(status=V1Statuses.SUCCEEDED)
+        response = self.client.post(f"{self.url}{train.uuid.hex}/resume/")
+        assert response.status_code == status.HTTP_201_CREATED, response.data
+        Run.objects.filter(pk=train.id).update(status=V1Statuses.SUCCEEDED)
+        url = f"{self.url}{dag.uuid.hex}/resume/"
+        response = self.client.post(url)
+        assert response.status_code == status.HTTP_201_CREATED, response.data
+        dag.refresh_from_db()
+        self._prepare_cache_run(dag)
+        deploy.refresh_from_db()
+        assert deploy.status == V1Statuses.CREATED
+        assert deploy.original_id is None
+        self._prepare_cache_run(deploy)
+        assert deploy.original_id == original.id
+        Run.objects.filter(pk=dag.id).update(status=V1Statuses.SUCCEEDED)
+        response = self.client.post(url)
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert "Nothing to resume" in str(response.data)
 
     def test_cache_uses_the_patched_container(self):
         source = {

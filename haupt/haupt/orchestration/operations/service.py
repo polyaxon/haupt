@@ -13,6 +13,7 @@ from clipped.utils.strings import is_template_ref
 from haupt.common.service_interface import Service
 from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
+from haupt.db.managers.flows import get_runs_to_resume
 from haupt.db.managers.runs import PIPELINE_KIND_FLAGS
 from haupt.db.managers.statuses import new_run_status
 from polyaxon._compiler.contexts import resolve_globals_contexts
@@ -20,6 +21,7 @@ from polyaxon._constants.metadata import (
     META_ALLOW_FAILURE,
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
+    META_FROM_OP,
     META_HAS_HOOKS,
     META_HAS_MATRICES,
     META_ITERATION,
@@ -46,6 +48,7 @@ from polyaxon._schemas.types import V1ArtifactsType
 from polyaxon._utils.fqn_utils import get_project_instance, get_run_instance
 from polyaxon.exceptions import PolyaxonSchemaError
 from polyaxon.schemas import (
+    LifeCycle,
     ManagedBy,
     V1CloningKind,
     V1CompiledOperation,
@@ -305,6 +308,8 @@ class OperationsService(Service):
             .only("id")
             .last()
         )
+        if not build:  # A resumed pipeline keeps the image without the link
+            return
         Models.RunEdge(
             upstream_id=build.id,
             downstream_id=run.id,
@@ -618,6 +623,18 @@ class OperationsService(Service):
             self.save_build_relation(run_init_spec)
         return run_init_spec.instance
 
+    @staticmethod
+    def _keeps_its_runs(run: BaseRun) -> bool:
+        # A schedule and a tuning sweep go on with new runs
+        return (
+            run.is_managed
+            and run.has_pipeline
+            and not run.has_workload
+            and not run.is_schedule
+            and run.runtime not in V1MatrixKind.iteration_values()
+            and run.pipeline_runs.exists()
+        )
+
     def resume_run(
         self,
         run: BaseRun,
@@ -634,6 +651,16 @@ class OperationsService(Service):
         meta_info = kwargs.pop("meta_info", {}) or {}
         status_meta_info = kwargs.pop("status_meta_info", None)
         recompile = meta_info.pop(META_RECOMPILE, False)
+        if self._keeps_its_runs(run):
+            if content or recompile:
+                raise PolyaxonSchemaError(
+                    "Cannot change a DAG or a sweep on resume. Resume one of its "
+                    "operations with -f, or use restart -f for the pipeline."
+                )
+            if LifeCycle.succeeded(run.status) and not get_runs_to_resume(run):
+                raise PolyaxonSchemaError("Nothing to resume. Use restart instead.")
+            # Its runs come from this version of the component
+            kwargs["component_state"] = run.component_state
         if recompile:
             if not content:
                 raise PolyaxonSchemaError(
@@ -716,6 +743,7 @@ class OperationsService(Service):
     ) -> BaseRun:
         meta_info = kwargs.pop("meta_info", {}) or {}
         recompile = meta_info.pop(META_RECOMPILE, False)
+        from_op = meta_info.get(META_FROM_OP)
         if recompile:
             if not content:
                 raise PolyaxonSchemaError(
@@ -746,7 +774,7 @@ class OperationsService(Service):
             if dirs:
                 meta_info[META_COPY_ARTIFACTS] = V1ArtifactsType(dirs=dirs).to_dict()
 
-        instance = self.init_run(
+        spec = self.init_run(
             project_id=run.project_id,
             user_id=user_id or run.user_id,
             name=name or run.name,
@@ -762,7 +790,16 @@ class OperationsService(Service):
             meta_info=meta_info,
             use_override_patch_strategy=True,
             **kwargs,
-        ).instance
+        )
+        instance = spec.instance
+        if from_op is not None:
+            if not instance.is_restart:
+                raise PolyaxonSchemaError("Cannot restart from an op in copy mode.")
+            if not run.is_dag or run.is_executable_dag or not instance.is_dag:
+                raise PolyaxonSchemaError("Only a DAG can restart from an operation.")
+            ops = spec.compiled_operation.run.operations
+            if not any(op.name == from_op for op in ops):
+                raise PolyaxonSchemaError(f"Unknown DAG operation: {from_op!r}.")
         instance.save()
         if build_destination:
             self._clone_build(original_run=run, run=instance)

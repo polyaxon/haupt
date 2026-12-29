@@ -163,7 +163,9 @@ class APIHandler:
         if not run:
             return
 
-        cache_clones = [i for i in get_cache_clones(run.id)]
+        cache_clones = list(
+            get_cache_clones(run.id).exclude(status__in=LifeCycle.DONE_VALUES)
+        )
         if cache_clones:
             Models.Run.all.filter(id__in=cache_clones).update(
                 original=None, cloning_kind=None, pending=None

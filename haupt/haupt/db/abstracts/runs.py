@@ -196,5 +196,8 @@ class BaseRun(
     def has_notifier_runtime(self):
         return self.runtime == V1RunKind.NOTIFIER
 
-    def get_last_condition(self):
-        return (self.status_conditions or [{}])[-1]
+    def get_last_condition(self, *statuses):
+        conditions = self.status_conditions or []
+        if statuses:
+            conditions = [c for c in conditions if c.get("type") in statuses]
+        return (conditions or [{}])[-1]

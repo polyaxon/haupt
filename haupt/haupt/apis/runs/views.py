@@ -96,6 +96,10 @@ class RunCloneView(RunEndpoint, CreateEndpoint):
     def pre_validate(self, obj):
         # Restart/Copy original run
         if obj.cloning_kind == V1CloningKind.CACHE:
+            if not obj.original:
+                raise ValidationError(
+                    "Cannot clone this cache hit because its original run was deleted."
+                )
             return obj.original
         return obj
 

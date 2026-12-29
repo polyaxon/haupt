@@ -20,7 +20,11 @@ from haupt.apis.serializers.base.user_mixin import UserMixin
 from haupt.db.defs import Models
 from haupt.db.managers.runs import PIPELINE_KIND_FLAGS, create_run
 from haupt.orchestration import operations
-from polyaxon._constants.metadata import META_ALLOW_FAILURE, META_CONCURRENCY
+from polyaxon._constants.metadata import (
+    META_ALLOW_FAILURE,
+    META_CONCURRENCY,
+    META_FROM_OP,
+)
 from polyaxon.exceptions import PolyaxonException
 from polyaxon.schemas import (
     LifeCycle,
@@ -334,10 +338,11 @@ class RunDetailSerializer(
                         incoming[flag] = meta[flag]
             if validated_data.get("merge") and incoming:
                 incoming = meta | incoming
-            if META_ALLOW_FAILURE in meta:
-                incoming[META_ALLOW_FAILURE] = meta[META_ALLOW_FAILURE]
-            else:
-                incoming.pop(META_ALLOW_FAILURE, None)
+            for flag in (META_ALLOW_FAILURE, META_FROM_OP):
+                if flag in meta:
+                    incoming[flag] = meta[flag]
+                else:
+                    incoming.pop(flag, None)
             validated_data["meta_info"] = incoming
         validated_data = self.validated_tags(
             validated_data=validated_data, tags=instance.tags

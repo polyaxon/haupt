@@ -255,14 +255,18 @@ class TestRunDetailViewV1(BaseTestRunApi):
         new_object = self.model_class.objects.get(id=self.object.id)
         assert new_object.outputs == {"foo_new": "bar_new", "foo": "bar", "loss": 0.001}
 
-    def test_tracking_cannot_change_allow_failure(self):
-        for policy, value in (({}, True), ({"allow_failure": True}, False)):
+    def test_tracking_cannot_change_run_policies(self):
+        for policy, value in (
+            ({}, {"allow_failure": True, "from_op": "train"}),
+            ({"allow_failure": True}, {"allow_failure": False}),
+            ({"from_op": "train"}, {"from_op": "prep"}),
+        ):
             with self.subTest(policy=policy):
                 self.object.meta_info = {"old": 1, **policy}
                 self.object.save(update_fields=["meta_info"])
                 for data, expected in (
                     (
-                        {"merge": True, "meta_info": {"allow_failure": value}},
+                        {"merge": True, "meta_info": value},
                         {"old": 1},
                     ),
                     ({"meta_info": {"new": 2}}, {"new": 2}),

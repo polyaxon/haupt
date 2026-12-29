@@ -67,6 +67,7 @@ from polyaxon.exceptions import (
 )
 from polyaxon.schemas import (
     LifeCycle,
+    LiveState,
     ManagedBy,
     V1CloningKind,
     V1CompiledOperation,
@@ -382,6 +383,15 @@ class SchedulingManager:
         )
         if run.is_dag:
             failures = failures.exclude(ALLOWED_FAILURE)
+            # An unused failure handler kept on restart is already upstream_failed.
+            if run.cloning_kind == V1CloningKind.RESTART:
+                failures = failures.exclude(
+                    cloning_kind=V1CloningKind.CACHE, status=V1Statuses.UPSTREAM_FAILED
+                )
+        resumed = run.get_last_condition(V1Statuses.RESUMING)
+        if resumed:
+            # A nested pipeline keeps its old failures until its turn comes
+            failures = failures.filter(updated_at__gt=resumed["last_update_time"])
         failed_count = failures.count()
         if failed_count == 0:
             return False
@@ -470,8 +480,15 @@ class SchedulingManager:
         run: Models.Run, pipeline_run_id: Optional[int] = None
     ) -> QuerySet:
         # A caller may still be waiting for this run when its inputs are ready.
-        dependencies = run.upstream_edges.exclude(kind=V1RunEdgeKind.CALL)
-        upstream = Models.Run.objects.filter(id__in=dependencies.values("upstream_id"))
+        # Links added by hand only show a relation.
+        upstream_ids = run.upstream_edges.exclude(
+            kind__in=[V1RunEdgeKind.CALL, V1RunEdgeKind.MANUAL]
+        ).values("upstream_id")
+        live = Models.Run.objects.filter(id__in=upstream_ids)
+        # Archived and deleted runs only count when no live one is left
+        upstream = Models.Run.all.filter(
+            Q(live_state=LiveState.LIVE) | ~Exists(live), id__in=upstream_ids
+        )
         if pipeline_run_id:
             upstream = upstream.filter(pipeline_id=pipeline_run_id)
         return upstream
@@ -652,6 +669,18 @@ class SchedulingManager:
 
     @classmethod
     def _start_pipeline(cls, run: Models.Run):
+        # After a resume, the upstreams that are already done won't trigger anything
+        edges = Models.RunEdge.objects.filter(
+            kind=V1RunEdgeKind.DAG, downstream_id=OuterRef("id")
+        )
+        for op in run.pipeline_runs.filter(
+            Exists(edges.filter(upstream__status__in=LifeCycle.DONE_VALUES)),
+            status=V1Statuses.CREATED,
+            pending=None,
+        ).annotate(
+            is_skipped=Exists(edges.filter(upstream__status=V1Statuses.SKIPPED))
+        ):
+            cls._trigger_downstream([op], is_skipped=op.is_skipped)
         dag = flows.get_run_dag(run)
         max_budget = 100
         independent_ops = dags.get_independent_ops(dag)
@@ -659,7 +688,7 @@ class SchedulingManager:
         if len(independent_ops) > 1 and run_max_budget > 0:
             max_budget = run_max_budget
         independent_ops = (
-            Models.Run.objects.filter(
+            run.pipeline_runs.filter(
                 id__in=independent_ops,
                 status=V1Statuses.CREATED,
                 pending=None,
@@ -688,6 +717,9 @@ class SchedulingManager:
             message="Operation is running",
         )
         new_run_status(run=run, condition=condition)
+        if is_pipeline_done(run):
+            # The failed runs were already fixed one by one
+            cls.runs_check_pipeline(run.id, run=run)
         return run
 
     @classmethod
@@ -1423,9 +1455,12 @@ class SchedulingManager:
         if run.has_tuner_runtime:
             cls.runs_iterate(run_id=run.id, run=run)
 
-        # Queue more runs for the pipeline: a call edge doesn't gate its callee
+        # Queue more runs for the pipeline: a call edge doesn't gate its callee,
+        # and a link added by hand doesn't gate anything
         downstream_runs = Models.Run.objects.filter(
-            upstream_edges__in=run.downstream_edges.exclude(kind=V1RunEdgeKind.CALL),
+            upstream_edges__in=run.downstream_edges.exclude(
+                kind__in=[V1RunEdgeKind.CALL, V1RunEdgeKind.MANUAL]
+            ),
             status=V1Statuses.CREATED,
         )
         cls._trigger_downstream(
@@ -1469,6 +1504,9 @@ class SchedulingManager:
     def runs_check_pipeline(cls, run_id: int, run: Optional[Models.Run] = None):
         run = cls.get_run(run_id=run_id, run=run, defer=STATUS_UPDATE_COLUMNS_DEFER)
         if not run or run.is_executable_dag:
+            return
+        # Its runs can still show their previous attempt
+        if run.is_managed and LifeCycle.is_compilable(run.status):
             return
 
         def _early_stop():
@@ -1605,10 +1643,8 @@ class SchedulingManager:
 
     @staticmethod
     def _has_interrupted_children(run: Models.Run) -> bool:
-        if run.is_schedule:
-            return False
-        # Interrupted while creating its children, preparing again duplicates them
-        if run.has_pipeline and run.has_children and not run.has_workload:
+        # Preparing a tuning sweep again starts another tuner
+        if run.has_children and run.runtime in V1MatrixKind.iteration_values():
             _logger.warning(
                 "Run `%s` is `%s` and already has children, it was not prepared again.",
                 run.id,

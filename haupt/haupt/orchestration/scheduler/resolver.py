@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Count, Max, Q, QuerySet
 from django.utils.timezone import now
 
@@ -22,8 +23,13 @@ from haupt.db.abstracts.runs import BaseRun
 from haupt.db.defs import Models
 from haupt.db.managers.artifacts import set_artifacts
 from haupt.db.managers.cache import get_run_state
+from haupt.db.managers.flows import get_runs_to_keep, get_runs_to_resume
 from haupt.db.managers.runs import PIPELINE_KIND_FLAGS
-from haupt.db.managers.statuses import new_run_status
+from haupt.db.managers.statuses import (
+    bulk_new_run_status,
+    new_run_status,
+    set_entity_status,
+)
 from haupt.db.managers.versions import get_component_version_state
 from haupt.db.query_managers.run import RunsOfflineFilter
 from haupt.orchestration import operations
@@ -40,6 +46,7 @@ from polyaxon._constants.metadata import (
     META_COPY_ARTIFACTS,
     META_DESTINATION_IMAGE,
     META_EDGE,
+    META_FROM_OP,
     META_HAS_DOWNSTREAM_EVENTS_TRIGGER,
     META_HAS_EARLY_STOPPING,
     META_IS_EXTERNAL,
@@ -80,6 +87,7 @@ from polyaxon.schemas import (
     V1Init,
     V1Join,
     V1JoinParam,
+    V1MatrixKind,
     V1Mount,
     V1Operation,
     V1OptimizationMetric,
@@ -416,6 +424,11 @@ class SchedulingResolver(resolver.BaseResolver):
                 edge_io = upstream_runs.get(edge.upstream_id)
                 # Check if the edge still exists, user might have deleted the upstream run
                 if not edge_io:
+                    if edge.upstream_id in hit_to_original:
+                        raise PolyaxonCompilerError(
+                            "An upstream run uses the results of a run that was "
+                            "archived or deleted."
+                        )
                     continue
                 for edge_k, edge_v in edge_values.items():
                     param_value, is_value_artifacts = cls._get_edge_param_value(
@@ -908,6 +921,25 @@ class SchedulingResolver(resolver.BaseResolver):
         self.run.save(update_fields=update_fields)
         self._resolve_artifacts_lineage_state()
 
+    @staticmethod
+    def _keep_result(run: BaseRun, old: BaseRun):
+        """Makes a new run a finished cache hit of an old one."""
+        is_cached = old.cloning_kind == V1CloningKind.CACHE
+        run.original_id = old.original_id if is_cached else old.id
+        run.cloning_kind = V1CloningKind.CACHE
+        run.pending = None
+        run.inputs = old.inputs
+        run.outputs = old.outputs
+        condition = V1StatusCondition.get_condition(
+            type=old.status,
+            status="True",
+            reason="PipelineRestart",
+            message="Run is using the results of the original pipeline",
+        )
+        set_entity_status(run, condition)
+        run.started_at = run.finished_at = now()
+        run.duration = 0
+
     @classmethod
     def _create_operation_dag(
         cls, run: BaseRun, compiled_operation: V1CompiledOperation
@@ -951,6 +983,8 @@ class SchedulingResolver(resolver.BaseResolver):
         # We create ops for each stage
         runs_by_names = {}
         tags_by_names = {}
+        from_op = (run.meta_info or {}).get(META_FROM_OP) if run.is_restart else None
+        kept = get_runs_to_keep(run.original) if from_op else {}
         for stage in topological_sort:
             for op_name in stage:
                 component_state = None
@@ -990,6 +1024,11 @@ class SchedulingResolver(resolver.BaseResolver):
                 cls._set_pipeline_run_pending_logic(
                     current_run=runs_by_names[op_name].instance, parent_run=run
                 )
+                upstream = run_config.dag[op_name].upstream
+                if op_name == from_op or any(up not in kept for up in upstream):
+                    kept.pop(op_name, None)
+                if op_name in kept:
+                    cls._keep_result(runs_by_names[op_name].instance, kept[op_name])
 
                 # Add events trigger flags
                 if run_config.dag[op_spec.name].downstream:
@@ -1094,11 +1133,11 @@ class SchedulingResolver(resolver.BaseResolver):
 
     @staticmethod
     def _get_schedule_since(run: BaseRun) -> Optional[datetime]:
-        for condition in reversed(run.status_conditions or []):
-            if condition.get("type") == V1Statuses.RESUMING:
-                return V1StatusCondition.get_last_update_time(
-                    condition.get("last_transition_time")
-                )
+        resumed = run.get_last_condition(V1Statuses.RESUMING)
+        if resumed:
+            return V1StatusCondition.get_last_update_time(
+                resumed.get("last_transition_time")
+            )
         return run.created_at if run.is_clone else None
 
     @classmethod
@@ -1510,9 +1549,63 @@ class SchedulingResolver(resolver.BaseResolver):
             new_run_status(run=run, condition=condition)
             return False
 
+    def _reset_unfinished_runs(self):
+        """Puts the unfinished runs of a resumed pipeline back to waiting."""
+        runs = get_runs_to_resume(self.run)
+        fields = ["content", "params", "pending", "state"]
+        for run, has_new_inputs in runs.items():
+            if not LifeCycle.is_done(run.status) and run.status != V1Statuses.CREATED:
+                raise PolyaxonCompilerError(
+                    f"Cannot resume the pipeline while {run.name} is active."
+                )
+            if has_new_inputs and not run.has_workload and run.pipeline_runs.exists():
+                raise PolyaxonCompilerError(
+                    f"Cannot resume {run.name}, it already created its runs. "
+                    "Use restart instead."
+                )
+            is_built = (run.meta_info or {}).get(META_DESTINATION_IMAGE)
+            compiled_operation, instance, _ = operations.init_run(
+                project_id=run.project_id,
+                user_id=run.user_id,
+                name=run.name,
+                op_spec=run.raw_content,
+                component_state=run.component_state,
+                cloning_kind=V1CloningKind.RESTART if is_built else None,
+                dag_run=self.run if self.run.is_dag else None,
+                dag_spec=self.compiled_operation,
+            )
+            self._set_pipeline_run_pending_logic(
+                current_run=instance, parent_run=self.run
+            )
+            for field in fields:
+                setattr(run, field, getattr(instance, field))
+            if compiled_operation.outputs:  # Same as `resolve_io`
+                run.outputs = None
+            if run.cloning_kind == V1CloningKind.CACHE:
+                run.original_id = run.cloning_kind = None
+
+        # The next compile adds these edges again, now they would count in the trigger
+        Models.RunEdge.objects.filter(
+            kind__in=[V1RunEdgeKind.BUILD, V1RunEdgeKind.JOIN, V1RunEdgeKind.RUN],
+            downstream__in=runs,
+        ).delete()
+        condition = V1StatusCondition.get_condition(
+            type=V1Statuses.CREATED, status=True, reason="PipelineResume"
+        )
+        fields += ["outputs", "original_id", "cloning_kind"]
+        runs = list(runs)
+        for i in range(0, len(runs), 100):
+            bulk_new_run_status(runs[i : i + 100], condition, fields)
+
+    @transaction.atomic
     def _apply_pipeline_contexts(self):
         if self.compiled_operation.schedule:
             # `runs_start` creates its first run.
+            return self.compiled_operation
+        if self.run.has_pipeline and self.run.pipeline_runs.exists():
+            # A tuning sweep goes on with new runs
+            if self.run.runtime not in V1MatrixKind.iteration_values():
+                self._reset_unfinished_runs()
             return self.compiled_operation
         if self.compiled_operation.matrix:
             self._create_operation_matrix(
@@ -1568,6 +1661,14 @@ class SchedulingResolver(resolver.BaseResolver):
         # A run reuses results only when its spec enables the cache; a DAG's
         # or a matrix's `cache` passes down to its runs
         if not compiled_operation.cache or not compiled_operation.cache.is_enabled:
+            return False
+        # A pipeline restarted from an op already kept what it can reuse
+        top = run.pipeline and (run.pipeline.controller or run.pipeline)
+        if (
+            top
+            and top.cloning_kind == V1CloningKind.RESTART
+            and (top.meta_info or {}).get(META_FROM_OP)
+        ):
             return False
         # Cache is disabled by default for cloned ops
         if run.original_id:
