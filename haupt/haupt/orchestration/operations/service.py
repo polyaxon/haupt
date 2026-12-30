@@ -532,11 +532,19 @@ class OperationsService(Service):
             if tags:
                 tags = to_list(tags, check_none=True, to_unique=True)
             kind, runtime = self.get_kind(compiled_operation)
+            # A schedule can wrap a matrix, so check both before get_meta_info.
+            is_managed = ManagedBy.is_managed(managed_by)
+            self.supports_kind(kind, runtime, supported_kinds, is_managed)
+            for wrapper_kind, wrapper in (
+                (V1RunKind.MATRIX, compiled_operation.matrix),
+                (V1RunKind.SCHEDULE, compiled_operation.schedule),
+            ):
+                if wrapper:
+                    self.supports_kind(
+                        wrapper_kind, wrapper.kind, supported_kinds, is_managed
+                    )
             kind, runtime, meta_info = self.get_meta_info(
                 compiled_operation, kind, runtime, meta_info, **kwargs
-            )
-            self.supports_kind(
-                kind, runtime, supported_kinds, ManagedBy.is_managed(managed_by)
             )
             kwargs["content"] = compiled_operation.to_json()
         if not name and auto_name:
